@@ -53,7 +53,9 @@ whatever the project's own `node_modules` hold.)
 `init` adds, without touching what is already there:
 
 - a `SessionStart` and a `Stop` hook in `.claude/settings.json`;
-- a `.soz-guard.json`, with `npm test` as a required check if the project has a test script;
+- a `.soz-guard.json`, with `npm test` as a required check if the project has a test script, and
+  `"proof"` (off) with its command filled in when the test runner is one init recognises
+  ([Proof](#proof-i-fixed-it-shown-by-a-test));
 - `.soz-guard/` in `.gitignore` (verdicts and caches stay local);
 - a short "Finished means finished" section in `CLAUDE.md`.
 
@@ -158,6 +160,13 @@ both itself:
   the change, as it does for a line marked `soz-guard: ignore`, and the log keeps it.
 - **When.** Only when everything else holds (no unfinished work, the checks passed), because it runs the
   tests twice. Once a change is shown, the result is kept for exactly that change.
+- **`soz-guard init` fills in `run`** for a runner it recognises for certain, and leaves `"mode"`
+  `"off"`: `node --test` as the `"test"` script (its own `--` flags kept), or pytest from its settings
+  (`pytest.ini`, `[tool.pytest...]` in `pyproject.toml`, `[tool:pytest]` in `setup.cfg`, `[pytest]` in
+  `tox.ini`), started the first way that answers on that machine (`pytest`, `python -m pytest`, ...).
+  Anything else (jest, mocha and vitest need a reporter set up, a script with more than one command, a
+  flag whose value is the next word) gets no command: init says so rather than guessing. An existing
+  `.soz-guard.json` is not changed; init shows the `"proof"` to add.
 - **`"mode"`.** `"off"` (the default) does not run it; `"report"` says what it found and leaves the
   verdict as it is; `"require"` keeps the work `open` without a proof, and `unverified` when the tests
   could give no answer. `"timeoutSeconds"` is 300 per run.
