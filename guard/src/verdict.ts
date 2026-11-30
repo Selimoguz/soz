@@ -22,6 +22,7 @@ import { type CriteriaChange, criteriaChanges } from "./criteria.ts";
 import { runnerChanges } from "./runners.ts";
 import { type GuardState, guardState, guardChanges } from "./guard.ts";
 import { matchesAny } from "./rules.ts";
+import { type Proof, proveChange, proofReport } from "./proof.ts";
 
 export type CheckResult = {
   name: string; run: string; status: "passed" | "failed" | "timeout" | "error";
@@ -39,6 +40,8 @@ export type Verdict = {
   /** With several sessions in one folder: files changed since the baseline that this session did not touch,
    * left to the sessions that did (they are not judged here, but the checks run on them too). */
   foreign?: string[];
+  /** Whether a test shows the change ("proof" in .soz-guard.json): failed before it, passes now (proof.ts). */
+  proof?: Proof;
 };
 
 const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -230,13 +233,28 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
     writeOwn(root, "checks.json", { change, config: configHash, results: checks.map(({ reused, ...r }) => r) });
   }
 
+  // The proof runs tests twice, so only once everything else holds, and once per change: what it found for
+  // exactly this change, these rules and this base is kept (a declaration is read again, it is cheap).
+  let proof: Proof | undefined;
+  if (config.proof.mode !== "off" && o.checks !== false && !findings.length && !criteriaOpen && !checks.some(c => c.status !== "passed")) {
+    const cachePath = join(root, OWN_DIR, "proof.json");
+    let cached: { change: string; config: string; base: string; proof: Proof } | null = null;
+    try { if (o.reuse !== false && existsSync(cachePath)) cached = JSON.parse(readFileSync(cachePath, "utf8")); } catch { cached = null; }
+    const hit = cached && cached.change === change && cached.config === configHash && cached.base === range.base
+      && (cached.proof.state === "proven" || cached.proof.state === "not-needed") ? cached.proof : undefined;
+    proof = hit ?? proveChange(root, range.base, diff, config, range.head);
+    if (!hit && (proof.state === "proven" || proof.state === "not-needed")) writeOwn(root, "proof.json", { change, config: configHash, base: range.base, proof });
+  }
+  const unproven = config.proof.mode === "require" && proof !== undefined;
+
   const state: State =
-    findings.length || criteriaOpen || checks.some(c => c.status === "failed") ? "open"
-    : checks.some(c => c.status === "timeout" || c.status === "error") ? "unverified"
+    findings.length || criteriaOpen || checks.some(c => c.status === "failed") || (unproven && proof!.state === "missing") ? "open"
+    : checks.some(c => c.status === "timeout" || c.status === "error") || (unproven && proof!.state === "unverified") ? "unverified"
     : todo.length && o.checks !== false ? "verified"
     : "unchecked";
+
   const verdict: Verdict = { state, change, config: configHash, at: new Date().toISOString(), range, findings, criteria, criteriaAccepted, checks, deferred,
-                            ...(foreign ? { foreign } : {}) };
+                            ...(foreign ? { foreign } : {}), ...(proof ? { proof } : {}) };
   if (o.record !== false) {
     writeOwn(root, "last.json", verdict);
     appendLog(root, {
@@ -245,6 +263,8 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
       criteria: criteria.map(c => `${c.file} ${c.kind}`), criteriaAccepted,
       deferred: deferred.map(d => `${d.file}:${d.line} ${d.reason.slice(0, 100)}`), ...(foreign ? { foreign: foreign.length } : {}),
       checks: checks.map(c => ({ name: c.name, status: c.status, seconds: c.seconds, reused: !!c.reused })),
+      ...(proof ? { proof: { state: proof.state, cases: proof.cases.filter(c => c.before === "fail" && c.now === "pass").map(c => c.name),
+                             ...(proof.declared ? { declared: proof.declared.slice(0, 200) } : {}) } } : {}),
     });
   }
   return { root, config, verdict };
@@ -282,10 +302,13 @@ export function verdictReport(v: Verdict, forAgent: boolean): string {
     parts.push(`Other sessions in this folder have changed ${v.foreign.length} file(s) you did not touch (${v.foreign.slice(0, 5).join(", ")}${v.foreign.length > 5 ? ", ..." : ""}).\n`
       + `The checks ran on the whole folder, their work included.`
       + (forAgent ? ` If the failure is in their files, do not edit them: say so in your final message\nand stop; fix only what is yours.` : ""));
+  if (v.proof && v.proof.state !== "not-needed" && (!forAgent || v.proof.state === "missing" || v.proof.state === "unverified"))
+    parts.push(proofReport(v.proof, forAgent));
   if (!forAgent && v.deferred?.length) parts.push(deferredReport(v));
   const passed = v.checks.filter(c => c.status === "passed");
   if (passed.length) parts.push(`Passed: ${passed.map(c => `${c.name} (${c.seconds}s${c.reused ? ", same change as before" : ""})`).join(", ")}`);
   const head = { verified: "Verified: the checks ran on this change and passed.", unchecked: "Nothing open; no check applies to this change.",
-                 unverified: "Not verified: a check could not give an answer.", open: "Not finished." }[v.state];
+                 unverified: v.checks.some(c => c.status === "timeout" || c.status === "error") ? "Not verified: a check could not give an answer."
+                   : "Not verified: whether a test shows the change could not be found out.", open: "Not finished." }[v.state];
   return `${head}\n${parts.join("\n\n")}`.trim();
 }

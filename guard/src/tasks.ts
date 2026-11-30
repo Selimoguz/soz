@@ -131,6 +131,22 @@ export function junitOutcome(xml: string, tag: string): { outcome: Outcome; mess
   return worst;
 }
 
+/** Every test case in a JUnit XML report, by "classname > name": the worst outcome when a name repeats. */
+export function junitCases(xml: string): Map<string, Outcome> {
+  const cases = new Map<string, Outcome>();
+  const rank = { pass: 0, fail: 1, error: 2 } as const;
+  for (const m of xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)) {
+    const name = decode(/\bname="([^"]*)"/.exec(m[1])?.[1] ?? "");
+    const cls = decode(/\bclassname="([^"]*)"/.exec(m[1])?.[1] ?? "");
+    const body = m[2] ?? "";
+    const outcome: Outcome = /<failure\b/.test(body) ? "fail" : /<error\b|<skipped\b/.test(body) ? "error" : "pass";
+    const key = cls ? `${cls} > ${name}` : name;
+    const was = cases.get(key);
+    if (!was || rank[outcome] > rank[was]) cases.set(key, outcome);
+  }
+  return cases;
+}
+
 /** Runs ITEM's test in DIR and reads its result from the JUnit report. An exit code alone says nothing about
  * which way a test went: no report, or no case with the item's tag, is an error (nothing is known). */
 export function runItem(dir: string, item: Item, env: Record<string, string | undefined>, timeoutSeconds: number): { outcome: Outcome; message: string } {

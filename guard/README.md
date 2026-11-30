@@ -53,7 +53,9 @@ whatever the project's own `node_modules` hold.)
 `init` adds, without touching what is already there:
 
 - a `SessionStart` and a `Stop` hook in `.claude/settings.json`;
-- a `.soz-guard.json`, with `npm test` as a required check if the project has a test script;
+- a `.soz-guard.json`, with `npm test` as a required check if the project has a test script, and
+  `"proof"` (off) with its command filled in when the test runner is one init recognises
+  ([Proof](#proof-i-fixed-it-shown-by-a-test));
 - `.soz-guard/` in `.gitignore` (verdicts and caches stay local);
 - a short "Finished means finished" section in `CLAUDE.md`.
 
@@ -121,6 +123,57 @@ Plainly: locally, this is a matter of not showing, not of locking. The command i
 `.soz-guard.json`, and an agent that insists can ask to read the folder; the user then sees it ask.
 Holdout tests that must stay secret belong in CI, in a repository or a secret the pull request cannot
 read.
+
+## Proof: "I fixed it", shown by a test
+
+Passing tests say the code works now; they do not say the change did anything. A test that would have
+passed before the fix too shows nothing about the fix. With `"proof"`, a change to the code counts as
+shown only by a test case that **fails on the code before the change and passes now**. soz-guard runs
+both itself:
+
+```json
+{
+  "proof": {
+    "mode": "require",
+    "run": "node --test --test-reporter=junit --test-reporter-destination={junit} {files}"
+  }
+}
+```
+
+- **What runs.** The test files the change added or changed, with `run`: soz-guard puts them in for
+  `{files}` and a report's path in for `{junit}`. The runner has to write a JUnit report, because an
+  exit code cannot tell a failing test from one that never ran. With vitest:
+  `npx vitest run --reporter=junit --outputFile={junit} {files}`; with pytest:
+  `pytest --junitxml={junit} {files}`.
+- **Before and now.** "Before" is the code at the session's start in the hook (at HEAD for
+  `soz-guard check`), checked out into a temporary folder with the change's test files brought in.
+  Dependencies, which git does not keep, are linked there from the working tree (`"link"`, default
+  `["node_modules"]`). "Now" is the working tree. The working tree, the index and the branch are never
+  touched.
+- **What counts.** The same test case, by name, failing before and passing now. A case that passed
+  before too, or that was not there before (its file could not load on the old code, as when it imports
+  a function the change adds), shows nothing. For new behaviour, write the test so that it fails rather
+  than not loading.
+- **No change in behaviour.** Moving or renaming code has no such test. The agent says so:
+  `soz-guard proof --none "<why the behaviour is the same>"`. That holds for the working tree exactly as
+  it is then; any edit after voids it. When the agent stops, soz-guard tells the person why no test shows
+  the change, as it does for a line marked `soz-guard: ignore`, and the log keeps it.
+- **When.** Only when everything else holds (no unfinished work, the checks passed), because it runs the
+  tests twice. Once a change is shown, the result is kept for exactly that change.
+- **`soz-guard init` fills in `run`** for a runner it recognises for certain, and leaves `"mode"`
+  `"off"`: `node --test` as the `"test"` script (its own `--` flags kept), or pytest from its settings
+  (`pytest.ini`, `[tool.pytest...]` in `pyproject.toml`, `[tool:pytest]` in `setup.cfg`, `[pytest]` in
+  `tox.ini`), started the first way that answers on that machine (`pytest`, `python -m pytest`, ...).
+  Anything else (jest, mocha and vitest need a reporter set up, a script with more than one command, a
+  flag whose value is the next word) gets no command: init says so rather than guessing. An existing
+  `.soz-guard.json` is not changed; init shows the `"proof"` to add.
+- **`"mode"`.** `"off"` (the default) does not run it; `"report"` says what it found and leaves the
+  verdict as it is; `"require"` keeps the work `open` without a proof, and `unverified` when the tests
+  could give no answer. `"timeoutSeconds"` is 300 per run.
+
+Plainly: it shows that the test can fail and that this change is what makes it pass. Whether the test is
+about the bug the user reported is still for a person to read. Code is any file with a code extension
+outside the test folders; a change only to docs or config needs no proof.
 
 ## The criteria
 
@@ -593,6 +646,7 @@ soz-guard check --json
 soz-guard scan               # the static rules only
 soz-guard log                # the last verdicts, hook decisions and acceptances
 soz-guard log --verify       # whether the log's chain is intact
+soz-guard proof --none "<why>"   # the agent: this change does not change behaviour, so no test shows it
 ```
 
 ## What it guards against, and what it does not
@@ -612,6 +666,8 @@ boundary against an agent set on getting past it**, and should not be taken for 
 - **Even there, it judges what changed, not whether the code is right.** Code written to the tests
   (`if (n === 2) return 2`) passes them; holdout checks, which the agent never sees, are the answer to that.
   The static rules read lines, so unfinished work written without the words they look for passes them.
+  `soz-guard proof --none` is the agent's word that a change needs no test: it is told to the person, not
+  checked.
 - A person still looks at the change before it goes live. soz-guard tells them where to look.
 
 ## What it is not

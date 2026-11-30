@@ -42,7 +42,15 @@ export type Config = {
   /** "fewer" (default): fewer assertions in a criteria file need a person; "any-change": so does any
    * existing assertion that was changed or removed (moving it unchanged, or adding new ones, is fine). */
   assertions: "fewer" | "any-change";
+  /** A change to the code shown by a test that fails on the code before it and passes now (proof.ts). */
+  proof: ProofConfig;
 };
+
+/** MODE: "off" (default), "report" (said, the verdict unchanged) or "require" (no proof keeps the work open).
+ * RUN runs the given test files and writes a JUnit report: soz-guard puts the files in for {files} and the
+ * report's path in for {junit}. LINK: folders the code before the change is given from the working tree
+ * (dependencies, which git does not keep). */
+export type ProofConfig = { mode: "off" | "report" | "require"; run: string; link: string[]; timeoutSeconds: number };
 
 export const CONFIG_FILE = ".soz-guard.json";
 
@@ -67,14 +75,32 @@ export function configAt(root: string, rev: string): { config: Config; text: str
 /** The defaults, changed by TEXT, a .soz-guard.json (null: there is none). */
 export function parseConfig(text: string | null): Config {
   const config: Config = { rules: [...defaultRules], exclude: [...defaultExclude], disable: [], maxBlocks: 3,
-                           checks: [], criteria: [...defaultCriteria], runners: [...defaultRunners], criteriaChanges: "block", assertions: "fewer" };
+                           checks: [], criteria: [...defaultCriteria], runners: [...defaultRunners], criteriaChanges: "block", assertions: "fewer",
+                           proof: { mode: "off", run: "", link: ["node_modules"], timeoutSeconds: 300 } };
   if (text === null) return config;
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch (e) { throw new Error(`${CONFIG_FILE} is not valid JSON: ${(e as Error).message}`); }
   const j = parsed as Partial<{
     rules: Rule[]; exclude: string[]; disable: string[]; maxBlocks: number;
     checks: Check[]; criteria: string[]; runners: string[]; criteriaChanges: string; assertions: string;
+    proof: Partial<ProofConfig>;
   }>;
+  if (j.proof !== undefined) {
+    const p = j.proof;
+    if (!p || typeof p !== "object") throw new Error(`${CONFIG_FILE}: "proof" is an object: ${JSON.stringify(p)}`);
+    if (p.mode !== undefined && !["off", "report", "require"].includes(p.mode))
+      throw new Error(`${CONFIG_FILE}: "proof.mode" is "off", "report" or "require", not ${JSON.stringify(p.mode)}`);
+    if (p.run !== undefined && typeof p.run !== "string") throw new Error(`${CONFIG_FILE}: "proof.run" is a command: ${JSON.stringify(p.run)}`);
+    if (p.link !== undefined && (!Array.isArray(p.link) || p.link.some(l => typeof l !== "string")))
+      throw new Error(`${CONFIG_FILE}: "proof.link" is a list of folders: ${JSON.stringify(p.link)}`);
+    if (p.timeoutSeconds !== undefined && !(typeof p.timeoutSeconds === "number" && p.timeoutSeconds > 0))
+      throw new Error(`${CONFIG_FILE}: "proof.timeoutSeconds" is a number of seconds: ${JSON.stringify(p.timeoutSeconds)}`);
+    config.proof = { ...config.proof, ...p } as ProofConfig;
+    // without {junit} a run gives no report, and an exit code cannot tell a failing test from one that never ran
+    if (config.proof.mode !== "off" && !(config.proof.run.includes("{junit}") && config.proof.run.includes("{files}")))
+      throw new Error(`${CONFIG_FILE}: "proof.run" runs {files} and writes a JUnit report to {junit}, for example `
+        + `"node --test --test-reporter=junit --test-reporter-destination={junit} {files}"`);
+  }
   if (j.assertions !== undefined && j.assertions !== "fewer" && j.assertions !== "any-change")
     throw new Error(`${CONFIG_FILE}: "assertions" is "fewer" or "any-change", not ${JSON.stringify(j.assertions)}`);
   if (j.assertions) config.assertions = j.assertions;

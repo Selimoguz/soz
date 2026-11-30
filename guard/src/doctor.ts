@@ -36,6 +36,8 @@ export type Diagnosis = {
   rules: { active: string[]; own: { id: string; message: string }[]; off: string[] };
   /** what counts as a change to the tests or rules: the defaults, and the project's own additions */
   testChanges: { own: string[]; ownRunners: string[]; mode: "block" | "report"; assertions: "fewer" | "any-change" };
+  /** whether a change to the code has to be shown by a test that fails before it and passes now (proof.ts) */
+  proof: "off" | "report" | "require";
   hooks: AgentHook[];
   lastRun: { at: string; what: string } | null;
   gate: Gate;
@@ -230,6 +232,7 @@ export function diagnose(dir: string): Diagnosis {
              off: config.disable },
     testChanges: { own: (raw.criteria ?? []).filter(c => !defaultCriteria.includes(c)), ownRunners: (raw.runners ?? []).filter(r => !defaultRunners.includes(r)),
                    mode: config.criteriaChanges, assertions: config.assertions },
+    proof: config.proof.mode,
     hooks: agentHooks(root),
     lastRun: lastRun(root),
     gate: serverGate(root),
@@ -294,6 +297,8 @@ export function sessionLine(d: Diagnosis, lang = language()): string {
     parts.push(tr ? `Test değişikliği izleniyor: test dosyaları${own.length ? ", " + own.join(", ") : ""}`
                   : `Changes to tests watched: test files${own.length ? ", " + own.join(", ") : ""}`);
   }
+  if (d.proof === "require") parts.push(tr ? "Kod değişikliği bir testle gösterilmeli (önce başarısız, şimdi geçen)" : "A change to the code is shown by a test (fails before, passes now)");
+  else if (d.proof === "report") parts.push(tr ? "Kod değişikliğini bir testin gösterip göstermediği bildirilir" : "Whether a test shows a change to the code is reported");
   parts.push(gateWords(d.gate, tr, true));
   return `soz-guard · ${parts.join(" · ")}`;
 }
@@ -304,7 +309,12 @@ export function sessionContext(d: Diagnosis, lang = language(), relay = false): 
   const write = !relay ? ""
     : tr ? "Kullanıcının uygulaması bu satırı göstermiyor: ilk cevabının başına onu tek satır olarak, değiştirmeden yaz. "
          : "The user's app does not show this line: write it at the top of your first reply, as one line, unchanged. ";
-  return `${sessionLine(d, lang)}\n${write}` + (tr
+  const proof = d.proof === "off" ? ""
+    : tr ? "Kodda yaptığın bir değişikliği, değişiklikten önceki kodda başarısız olup şimdi geçen bir testle göster; soz-guard testi iki kodda da kendisi çalıştırır. "
+         + "Davranışı değiştirmeyen bir değişiklikte (taşıma, yeniden adlandırma) bunun yerine soz-guard proof --none \"<neden>\" çalıştır; kullanıcıya söylenir. "
+    : "Show a change you make to the code with a test that fails on the code before your change and passes now; soz-guard runs it on both itself. "
+      + "For a change that does not change behaviour (moving, renaming), run soz-guard proof --none \"<why>\" instead; the user is told. ";
+  return `${sessionLine(d, lang)}\n${write}${proof}` + (tr
     ? "İşini bitirmek istediğinde soz-guard yukarıdakileri denetler; tanımlı test yoksa testleri sen çalıştır ve sonucunu söyle. "
       + "\"Sunucudaki soz-guard gate\", soz-guard'ın sunucuda push'u denetleyen kısmıdır; \"buradan doğrulanamadı\" onun bu makineden okunamadığını söyler, projenin kendi betikleriyle ilgisi yoktur. "
       + "Kullanıcı soz-guard'ın neyi koruduğunu sorarsa: soz-guard doctor."
@@ -334,6 +344,13 @@ export function doctorText(d: Diagnosis, lang = language()): string {
   for (const u of d.unwired) out.push(tr
     ? `  ! ${u.from} içinde "${u.command}" var, ama .soz-guard.json'da zorunlu kontrol değil: soz-guard onu çalıştırmaz.\n    Bağlamak için .soz-guard.json'daki "checks" listesine: {"name": "tests", "run": "${u.command}"}`
     : `  ! ${u.from} has "${u.command}", but it is not a required check in .soz-guard.json: soz-guard does not run it.\n    To run it, add to "checks" in .soz-guard.json: {"name": "tests", "run": "${u.command}"}`);
+
+  h(tr ? "Değişikliğin testle gösterilmesi (.soz-guard.json \"proof\")" : "A test showing the change (.soz-guard.json \"proof\")");
+  out.push({ off: tr ? "  Kapalı." : "  Off.",
+             report: tr ? "  Bildirilir: koddaki değişikliği, önceki kodda başarısız olup şimdi geçen bir test gösteriyor mu, söylenir; iş bundan dolayı açık kalmaz."
+                        : "  Reported: whether a test that fails on the code before the change and passes now shows it is said; the work is not kept open for it.",
+             require: tr ? "  Zorunlu: koddaki bir değişiklik, önceki kodda başarısız olup şimdi geçen bir testle gösterilmedikçe iş bitmiş sayılmaz\n  (davranışı değiştirmeyen bir değişiklikte ajan bunu nedeniyle söyler, kişiye bildirilir)."
+                         : "  Required: a change to the code is not finished until a test that fails on the code before it and passes now shows it\n  (for a change that does not change behaviour the agent says so, with why, and the person is told)." }[d.proof]);
 
   h(tr ? "Kod kuralları (değişen satırlarda)" : "Code rules (on the changed lines)");
   const builtIn = d.rules.active.filter(id => !d.rules.own.some(r => r.id === id));

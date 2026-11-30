@@ -14,6 +14,8 @@ declare module "node:fs" {
   export function copyFileSync(from: string, to: string): void;
   export function appendFileSync(path: string, data: string, encoding: "utf8"): void;
   export function chmodSync(path: string, mode: number): void;
+  /** "junction" links a folder on Windows without the rights a symbolic link needs; elsewhere it is ignored. */
+  export function symlinkSync(target: string, path: string, type?: "dir" | "file" | "junction"): void;
 }
 
 declare module "node:path" {

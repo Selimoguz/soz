@@ -23,7 +23,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname, isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import { scan, report, repoRoot, loadConfig, parseConfig, configAt, CONFIG_FILE, OWN_DIR, gitIgnored as gitIgnoredPath, gitTracked, gitShow } from "./scan.ts";
@@ -32,6 +32,7 @@ import { startSession, readBaseline, snapshotTree, readTouched, recordTouched, r
          recordSessionLine, readSessionLine, markSessionLine, lineInReplies, codexOriginator } from "./session.ts";
 import { MARK, machineCommand, isThisSozGuard, powershellCommand, hookBody } from "./guard.ts";
 import { gate } from "./gate.ts";
+import { declareNoBehaviourChange, proofReport } from "./proof.ts";
 import { manifestOf, digestOf } from "./package.ts";
 import { diagnose, diagnoseServer, doctorText, serverText, sessionLine, sessionContext, language } from "./doctor.ts";
 
@@ -168,11 +169,14 @@ function hook(): number {
   if (finished(verdict.state)) {
     if (lineAsk) { process.stderr.write(lineAsk + "\n"); return 2; }
     writeFileSync(stateFile, JSON.stringify({ blocks: 0 }));
-    log(verdict.deferred.length ? `finished, ${verdict.deferred.length} line(s) left as they are on the agent's word` : "finished");
-    // Codex expects JSON from a Stop hook that lets the agent stop; what the agent left is told to the person
-    // here, by soz-guard, not left to the agent's final message
-    process.stdout.write(verdict.deferred.length
-      ? JSON.stringify({ systemMessage: `soz-guard: the agent may stop (${verdict.state}), but it left work as it is:\n${deferredReport(verdict)}` }) + "\n"
+    const declared = verdict.proof?.state === "declared";
+    log([verdict.deferred.length ? `finished, ${verdict.deferred.length} line(s) left as they are on the agent's word` : "finished",
+         declared ? "no test shows the change, on the agent's word that it does not change behaviour" : ""].filter(Boolean).join("; "));
+    // Codex expects JSON from a Stop hook that lets the agent stop; what the agent left, or says needs no test,
+    // is told to the person here, by soz-guard, not left to the agent's final message
+    const told = [verdict.deferred.length ? `it left work as it is:\n${deferredReport(verdict)}` : "", declared ? proofReport(verdict.proof!, false) : ""].filter(Boolean);
+    process.stdout.write(told.length
+      ? JSON.stringify({ systemMessage: `soz-guard: the agent may stop (${verdict.state}), but ${told.join("\n")}` }) + "\n"
       : "{}\n");
     return 0;
   }
@@ -360,13 +364,29 @@ function logCommand(args: string[]): number {
   const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(l => l.trim()) : [];
   for (const l of lines.slice(-Number(flag(args, "--last") ?? 20))) {
     try {
-      const e = JSON.parse(l) as { seq: number; at: string; event: string; state?: string; decision?: string; reason?: string; source?: string; findings?: unknown[]; criteria?: unknown[]; deferred?: unknown[]; checks?: { name: string; status: string }[] };
-      const what = e.event === "verdict" ? `${e.state} (${e.source}): ${e.findings?.length ?? 0} unfinished, ${e.criteria?.length ?? 0} criteria${e.deferred?.length ? `, ${e.deferred.length} left on the agent's word` : ""}${e.checks?.length ? ", " + e.checks.map(c => `${c.name} ${c.status}`).join(", ") : ""}`
-        : e.event === "hook" ? e.decision : e.event === "accept" ? `accepted: ${e.reason}` : e.event;
+      const e = JSON.parse(l) as { seq: number; at: string; event: string; state?: string; decision?: string; reason?: string; source?: string; findings?: unknown[]; criteria?: unknown[]; deferred?: unknown[]; checks?: { name: string; status: string }[]; proof?: { state: string } };
+      const what = e.event === "verdict" ? `${e.state} (${e.source}): ${e.findings?.length ?? 0} unfinished, ${e.criteria?.length ?? 0} criteria${e.deferred?.length ? `, ${e.deferred.length} left on the agent's word` : ""}${e.checks?.length ? ", " + e.checks.map(c => `${c.name} ${c.status}`).join(", ") : ""}${e.proof ? `, proof ${e.proof.state}` : ""}`
+        : e.event === "hook" ? e.decision : e.event === "accept" ? `accepted: ${e.reason}`
+        : e.event === "proof-none" ? `the agent says its change does not change behaviour: ${e.reason}` : e.event;
       process.stdout.write(`${String(e.seq).padStart(4)}  ${e.at}  ${e.event.padEnd(7)}  ${what}\n`);
     } catch { process.stdout.write(`      (unreadable line)\n`); }
   }
   if (!v.ok) process.stdout.write(`\nThe log is broken at entry ${v.brokenAt}: ${v.why}.\n`);
+  return 0;
+}
+
+/** The agent says its change does not change behaviour, so no test can fail before it and pass after: the work
+ * may then finish without one, bound to the working tree as it is now, and the person is told why. */
+function proof(args: string[]): number {
+  const reason = flag(args, "--none")?.trim();
+  if (!reason)
+    throw new Error('usage: soz-guard proof --none "<why the behaviour is the same>" (a change that does change behaviour is shown by a test instead)');
+  const root = repoRoot(process.cwd());
+  if (!root) throw new Error("not in a git repository");
+  const d = declareNoBehaviourChange(root, loadConfig(root), reason);
+  appendLog(root, { event: "proof-none", reason, tree: d.tree });
+  process.stdout.write(`Noted for the working tree as it is now: ${reason}\n`
+    + `The user is told when you finish. Any further edit voids it; a change that does change behaviour needs a test.\n`);
   return 0;
 }
 
@@ -415,6 +435,39 @@ function suggestedChecks(root: string): { name: string; run: string; timeoutSeco
     if (t && !/no test specified/.test(t)) return [{ name: "tests", run: "npm test", timeoutSeconds: 600 }];
   } catch { /* no package.json, or not JSON: no suggestion */ }
   return [];
+}
+
+/** Node flags that take their value as the next word: with one of these, which words are files is not certain. */
+const NODE_VALUE_FLAGS = ["--import", "--require", "--loader", "--experimental-loader", "--env-file", "--conditions", "--test-name-pattern",
+                          "--test-skip-pattern", "--test-reporter", "--test-reporter-destination", "--test-concurrency", "--test-timeout"];
+const READ = (root: string, f: string) => { try { return readFileSync(join(root, f), "utf8"); } catch { return null; } };
+
+/** proof.run for the project's test runner, when init recognises it for certain; null otherwise (no guess).
+ * node --test from the "test" script (its own flags kept, its files and reporters replaced), or pytest from its
+ * own settings file. Other runners (jest, mocha, vitest...) are not filled in: each needs its own reporter set up. */
+function suggestedProof(root: string): { run: string; from: string } | null {
+  let script: string | undefined;
+  try { script = (JSON.parse(READ(root, "package.json") ?? "") as { scripts?: Record<string, string> }).scripts?.test; } catch { script = undefined; }
+  if (script && !/[;&|<>`$()]/.test(script)) {
+    const words = script.trim().split(/\s+/);
+    const flags = words.slice(1).filter(w => w.startsWith("--"));
+    const valueTaken = words.slice(1).some((w, i, all) => NODE_VALUE_FLAGS.includes(w) && all[i + 1] !== undefined);
+    const shortFlag = words.slice(1).some(w => /^-[^-]/.test(w));
+    if (words[0] === "node" && flags.includes("--test") && !valueTaken && !shortFlag) {
+      const kept = flags.filter(f => f !== "--test" && !f.startsWith("--test-reporter"));
+      return { from: "package.json (node --test)",
+               run: ["node", ...kept, "--test", "--test-reporter=junit", "--test-reporter-destination={junit}", "{files}"].join(" ") };
+    }
+  }
+  const pytest = READ(root, "pytest.ini") !== null ? "pytest.ini"
+    : /^\[tool\.pytest/m.test(READ(root, "pyproject.toml") ?? "") ? "pyproject.toml"
+    : /^\[tool:pytest\]/m.test(READ(root, "setup.cfg") ?? "") ? "setup.cfg"
+    : /^\[pytest\]/m.test(READ(root, "tox.ini") ?? "") ? "tox.ini" : null;
+  if (!pytest) return null;
+  // how pytest is started on this machine is found out, not assumed: the first way that answers
+  const start = ["pytest", "python -m pytest", "python3 -m pytest", "py -m pytest"].find(c =>
+    spawnSync(`${c} --version`, { cwd: root, shell: true, encoding: "utf8", timeout: 30000, windowsHide: true }).status === 0);
+  return start ? { from: `${pytest} (pytest, started here as "${start}")`, run: `${start} --junitxml={junit} {files}` } : null;
 }
 
 /** The same command for a POSIX shell (git runs its hooks with sh, Git for Windows too): forward slashes. */
@@ -573,12 +626,25 @@ function init(dir: string, args: string[] = []): number {
   if (gitHook) done.push(installGitHook(root, args.includes("--checks")));
 
   const configPath = join(root, CONFIG_FILE);
-  if (existsSync(configPath)) done.push(`${CONFIG_FILE}: already there`);
-  else {
+  const proof = suggestedProof(root);
+  if (existsSync(configPath)) {
+    done.push(`${CONFIG_FILE}: already there`);
+    // a change to the config is the owner's to make (and is itself a change to the criteria): said, not written
+    let has = true;
+    try { has = (JSON.parse(readFileSync(configPath, "utf8")) as { proof?: unknown }).proof !== undefined; } catch { has = true; }
+    if (!has && proof)
+      done.push(`${CONFIG_FILE}: to have a change shown by a test that fails before it (README, "Proof"), add\n`
+        + `      "proof": ${JSON.stringify({ mode: "require", run: proof.run })}   (from ${proof.from})`);
+  } else {
     const checks = suggestedChecks(root);
-    writeFileSync(configPath, JSON.stringify({ checks, criteria: [], runners: [], criteriaChanges: "block", assertions: "fewer", disable: [], exclude: [], maxBlocks: 3, rules: [] }, null, 2) + "\n");
+    writeFileSync(configPath, JSON.stringify({ checks, criteria: [], runners: [], criteriaChanges: "block", assertions: "fewer", disable: [], exclude: [], maxBlocks: 3, rules: [],
+                                               ...(proof ? { proof: { mode: "off", run: proof.run } } : {}) }, null, 2) + "\n");
     done.push(`${CONFIG_FILE}: created` + (checks.length ? ` with the check "${checks[0].run}": work is finished only when it passes`
       : `; add the checks that must pass ("checks": [{"name": "tests", "run": "..."}])`));
+    done.push(proof
+      ? `${CONFIG_FILE}: "proof" is off; its command is filled in from ${proof.from}. To have a change shown by a test that fails before it, set "mode": "require"`
+      : `${CONFIG_FILE}: "proof" is not set up: no test runner was recognised for certain (node --test, pytest), so no command was guessed.\n`
+        + `      To use it, add "proof": {"mode": "require", "run": "<runs {files}, writes a JUnit report to {junit}>"} (README, "Proof")`);
   }
 
   const ignorePath = join(root, ".gitignore");
@@ -616,6 +682,7 @@ async function main(argv: string[]): Promise<number> {
   if (cmd === "ci") return ci(rest);
   if (cmd === "replay") return replay(rest);
   if (cmd === "accept") return accept(rest);
+  if (cmd === "proof") return proof(rest);
   if (cmd === "log") return logCommand(rest);
   if (cmd === "gate") return gate(rest);
   if (cmd === "digest") return digest(rest);
@@ -627,7 +694,7 @@ async function main(argv: string[]): Promise<number> {
     else process.stdout.write(findings.length ? `Unfinished work in what changed:\n${report(findings)}\n` : "Nothing unfinished in what changed.\n");
     return findings.length ? 1 : 0;
   }
-  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
+  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" | proof --none "<why>" | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
   return 2;
 }
 
