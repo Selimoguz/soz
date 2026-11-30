@@ -16,7 +16,7 @@ export type Rule = {
   exclude?: string[];
 };
 
-const CODE = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".java", ".kt", ".cs", ".go",
+export const CODE = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".java", ".kt", ".cs", ".go",
               ".php", ".dart", ".swift", ".rs", ".py", ".rb", ".lisp", ".lsp", ".sql", ".scala", ".c", ".cpp", ".h"];
 const C_LIKE = CODE.filter(e => ![".py", ".rb", ".lisp", ".lsp", ".sql"].includes(e));
 const TESTS = ["**/test/**", "**/tests/**", "**/__tests__/**", "**/*.test.*", "**/*.spec.*", "**/fixtures/**", "**/mocks/**"];

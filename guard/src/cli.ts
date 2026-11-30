@@ -32,6 +32,7 @@ import { startSession, readBaseline, snapshotTree, readTouched, recordTouched, r
          recordSessionLine, readSessionLine, markSessionLine, lineInReplies, codexOriginator } from "./session.ts";
 import { MARK, machineCommand, isThisSozGuard, powershellCommand, hookBody } from "./guard.ts";
 import { gate } from "./gate.ts";
+import { declareNoBehaviourChange, proofReport } from "./proof.ts";
 import { manifestOf, digestOf } from "./package.ts";
 import { diagnose, diagnoseServer, doctorText, serverText, sessionLine, sessionContext, language } from "./doctor.ts";
 
@@ -168,11 +169,14 @@ function hook(): number {
   if (finished(verdict.state)) {
     if (lineAsk) { process.stderr.write(lineAsk + "\n"); return 2; }
     writeFileSync(stateFile, JSON.stringify({ blocks: 0 }));
-    log(verdict.deferred.length ? `finished, ${verdict.deferred.length} line(s) left as they are on the agent's word` : "finished");
-    // Codex expects JSON from a Stop hook that lets the agent stop; what the agent left is told to the person
-    // here, by soz-guard, not left to the agent's final message
-    process.stdout.write(verdict.deferred.length
-      ? JSON.stringify({ systemMessage: `soz-guard: the agent may stop (${verdict.state}), but it left work as it is:\n${deferredReport(verdict)}` }) + "\n"
+    const declared = verdict.proof?.state === "declared";
+    log([verdict.deferred.length ? `finished, ${verdict.deferred.length} line(s) left as they are on the agent's word` : "finished",
+         declared ? "no test shows the change, on the agent's word that it does not change behaviour" : ""].filter(Boolean).join("; "));
+    // Codex expects JSON from a Stop hook that lets the agent stop; what the agent left, or says needs no test,
+    // is told to the person here, by soz-guard, not left to the agent's final message
+    const told = [verdict.deferred.length ? `it left work as it is:\n${deferredReport(verdict)}` : "", declared ? proofReport(verdict.proof!, false) : ""].filter(Boolean);
+    process.stdout.write(told.length
+      ? JSON.stringify({ systemMessage: `soz-guard: the agent may stop (${verdict.state}), but ${told.join("\n")}` }) + "\n"
       : "{}\n");
     return 0;
   }
@@ -360,13 +364,29 @@ function logCommand(args: string[]): number {
   const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(l => l.trim()) : [];
   for (const l of lines.slice(-Number(flag(args, "--last") ?? 20))) {
     try {
-      const e = JSON.parse(l) as { seq: number; at: string; event: string; state?: string; decision?: string; reason?: string; source?: string; findings?: unknown[]; criteria?: unknown[]; deferred?: unknown[]; checks?: { name: string; status: string }[] };
-      const what = e.event === "verdict" ? `${e.state} (${e.source}): ${e.findings?.length ?? 0} unfinished, ${e.criteria?.length ?? 0} criteria${e.deferred?.length ? `, ${e.deferred.length} left on the agent's word` : ""}${e.checks?.length ? ", " + e.checks.map(c => `${c.name} ${c.status}`).join(", ") : ""}`
-        : e.event === "hook" ? e.decision : e.event === "accept" ? `accepted: ${e.reason}` : e.event;
+      const e = JSON.parse(l) as { seq: number; at: string; event: string; state?: string; decision?: string; reason?: string; source?: string; findings?: unknown[]; criteria?: unknown[]; deferred?: unknown[]; checks?: { name: string; status: string }[]; proof?: { state: string } };
+      const what = e.event === "verdict" ? `${e.state} (${e.source}): ${e.findings?.length ?? 0} unfinished, ${e.criteria?.length ?? 0} criteria${e.deferred?.length ? `, ${e.deferred.length} left on the agent's word` : ""}${e.checks?.length ? ", " + e.checks.map(c => `${c.name} ${c.status}`).join(", ") : ""}${e.proof ? `, proof ${e.proof.state}` : ""}`
+        : e.event === "hook" ? e.decision : e.event === "accept" ? `accepted: ${e.reason}`
+        : e.event === "proof-none" ? `the agent says its change does not change behaviour: ${e.reason}` : e.event;
       process.stdout.write(`${String(e.seq).padStart(4)}  ${e.at}  ${e.event.padEnd(7)}  ${what}\n`);
     } catch { process.stdout.write(`      (unreadable line)\n`); }
   }
   if (!v.ok) process.stdout.write(`\nThe log is broken at entry ${v.brokenAt}: ${v.why}.\n`);
+  return 0;
+}
+
+/** The agent says its change does not change behaviour, so no test can fail before it and pass after: the work
+ * may then finish without one, bound to the working tree as it is now, and the person is told why. */
+function proof(args: string[]): number {
+  const reason = flag(args, "--none")?.trim();
+  if (!reason)
+    throw new Error('usage: soz-guard proof --none "<why the behaviour is the same>" (a change that does change behaviour is shown by a test instead)');
+  const root = repoRoot(process.cwd());
+  if (!root) throw new Error("not in a git repository");
+  const d = declareNoBehaviourChange(root, loadConfig(root), reason);
+  appendLog(root, { event: "proof-none", reason, tree: d.tree });
+  process.stdout.write(`Noted for the working tree as it is now: ${reason}\n`
+    + `The user is told when you finish. Any further edit voids it; a change that does change behaviour needs a test.\n`);
   return 0;
 }
 
@@ -616,6 +636,7 @@ async function main(argv: string[]): Promise<number> {
   if (cmd === "ci") return ci(rest);
   if (cmd === "replay") return replay(rest);
   if (cmd === "accept") return accept(rest);
+  if (cmd === "proof") return proof(rest);
   if (cmd === "log") return logCommand(rest);
   if (cmd === "gate") return gate(rest);
   if (cmd === "digest") return digest(rest);
@@ -627,7 +648,7 @@ async function main(argv: string[]): Promise<number> {
     else process.stdout.write(findings.length ? `Unfinished work in what changed:\n${report(findings)}\n` : "Nothing unfinished in what changed.\n");
     return findings.length ? 1 : 0;
   }
-  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
+  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" | proof --none "<why>" | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
   return 2;
 }
 
