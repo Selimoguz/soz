@@ -41,6 +41,10 @@ declare module "node:child_process" {
     cwd?: string; encoding: "utf8"; maxBuffer?: number; input?: string; env?: Record<string, string | undefined>;
     stdio?: ("pipe" | "ignore")[];
   }): string;
+  /** With no encoding, the output as bytes (git cat-file --batch gives sizes in bytes, not characters). */
+  export function execFileSync(file: string, args: string[], options: {
+    cwd?: string; maxBuffer?: number; input?: string; stdio?: ("pipe" | "ignore")[];
+  }): Uint8Array;
   type SpawnResult = { status: number | null; stdout: string; stderr: string; signal?: string | null; error?: Error & { code?: string } };
   type SpawnOptions = {
     cwd?: string; encoding: "utf8"; input?: string; timeout?: number; maxBuffer?: number;
@@ -70,3 +74,8 @@ declare const process: {
 declare const console: { log(...args: unknown[]): void };
 
 interface ImportMeta { url: string }
+
+declare class TextDecoder {
+  constructor(label?: string);
+  decode(input: Uint8Array): string;
+}

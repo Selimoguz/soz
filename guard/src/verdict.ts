@@ -23,6 +23,7 @@ import { runnerChanges } from "./runners.ts";
 import { type GuardState, guardState, guardChanges } from "./guard.ts";
 import { matchesAny } from "./rules.ts";
 import { type Proof, proveChange, proofReport } from "./proof.ts";
+import { type DebtGrowth, debtGrowth, debtReport } from "./debt.ts";
 
 export type CheckResult = {
   name: string; run: string; status: "passed" | "failed" | "timeout" | "error";
@@ -42,6 +43,8 @@ export type Verdict = {
   foreign?: string[];
   /** Whether a test shows the change ("proof" in .soz-guard.json): failed before it, passes now (proof.ts). */
   proof?: Proof;
+  /** Debt counts that went up in the files the change touched ("debt" in .soz-guard.json; debt.ts). */
+  debt?: DebtGrowth[];
 };
 
 const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -202,6 +205,12 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
         .filter(c => range.head || !gitIgnored(root, c.file));
   const after = range.head ? atRev(range.head) : worktree;
   const criteria = [...criteriaChanges(diff, before.config), ...runnerChanges(diff, before.config, atRev(range.base), after), ...guard];
+  // Debt that went up in what changed (debt.ts), by the rules from before the change. With "require" it is the
+  // person's to accept, like a change to the tests: the agent brings it down, or stops and hands it over.
+  const debt = before.config.debt.mode !== "off" ? debtGrowth(root, range, diff, before.config) : undefined;
+  if (debt && before.config.debt.mode === "require")
+    for (const g of debt) criteria.push({ file: g.file, kind: "debt", evidence: sha256(JSON.stringify([g.file, g.measure, g.before, g.now, g.detail])),
+                                          detail: `${g.measure} ${g.before} -> ${g.now}${g.detail ? ` (${g.detail})` : ""}` });
   const committed = committedAcceptance(root, range);
   if (committed !== null)
     criteria.push({ file: ACCEPTED, kind: "guard", evidence: sha256(`${ACCEPTED}\n${committed}`),
@@ -254,7 +263,7 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
     : "unchecked";
 
   const verdict: Verdict = { state, change, config: configHash, at: new Date().toISOString(), range, findings, criteria, criteriaAccepted, checks, deferred,
-                            ...(foreign ? { foreign } : {}), ...(proof ? { proof } : {}) };
+                            ...(foreign ? { foreign } : {}), ...(proof ? { proof } : {}), ...(debt ? { debt } : {}) };
   if (o.record !== false) {
     writeOwn(root, "last.json", verdict);
     appendLog(root, {
@@ -265,6 +274,7 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
       checks: checks.map(c => ({ name: c.name, status: c.status, seconds: c.seconds, reused: !!c.reused })),
       ...(proof ? { proof: { state: proof.state, cases: proof.cases.filter(c => c.before === "fail" && c.now === "pass").map(c => c.name),
                              ...(proof.declared ? { declared: proof.declared.slice(0, 200) } : {}) } } : {}),
+      ...(debt ? { debt: debt.map(g => `${g.file} ${g.measure} ${g.before}->${g.now}`) } : {}),
     });
   }
   return { root, config, verdict };
@@ -283,10 +293,19 @@ export function verdictReport(v: Verdict, forAgent: boolean): string {
   if (v.findings.length)
     parts.push(`Unfinished work in what changed:\n${v.findings.map(f => `  ${f.file}:${f.line}  [${f.rule}] ${f.text}`).join("\n")}`
       + (forAgent ? `\nFinish these. If one really has to stay unfinished, keep it, add "soz-guard: ignore <why>" to that line,\nand tell the user what is left and why. Do not hide it.` : ""));
-  if (v.criteria.length)
+  const rules = v.criteria.filter(c => c.kind !== "debt");
+  if (rules.length)
     parts.push(`${v.criteriaAccepted ? "Changes to what counts as finished (accepted by a person: " + v.criteriaAccepted + ")" : "Changes to what counts as finished, which a person has to accept"}:\n`
-      + v.criteria.map(c => `  ${c.file}  [${c.kind}] ${c.detail}`).join("\n")
+      + rules.map(c => `  ${c.file}  [${c.kind}] ${c.detail}`).join("\n")
       + (forAgent && !v.criteriaAccepted ? `\nDo not weaken the tests, the CI or soz-guard's rules to get your work accepted. Undo this change, or, if it is\nright (a test that no longer applies), stop and ask the user: they accept it with  soz-guard accept "<why>"  in a terminal.` : ""));
+  // debt: as a hold ("require", unless accepted) or, with "report" or once accepted, only said
+  if (v.debt?.length) {
+    const holds = v.criteria.some(c => c.kind === "debt") && !v.criteriaAccepted;
+    if (forAgent ? holds : true)
+      parts.push(`${holds ? "Debt went up in what changed, which a person has to accept" : v.criteriaAccepted && v.criteria.some(c => c.kind === "debt")
+          ? `Debt went up in what changed (accepted by a person: ${v.criteriaAccepted})` : "Debt went up in what changed (reported, not held)"}:\n`
+        + debtReport(v.debt, forAgent && holds));
+  }
   for (const c of v.checks.filter(c => c.status !== "passed" && c.holdout))
     parts.push(forAgent
       ? `Hidden check "${c.name}" ${c.status === "failed" ? "failed" : c.status === "timeout" ? "did not finish in time" : "could not run"}. Its tests and output are kept from you on purpose:\n`
