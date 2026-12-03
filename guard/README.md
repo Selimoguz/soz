@@ -175,6 +175,57 @@ Plainly: it shows that the test can fail and that this change is what makes it p
 about the bug the user reported is still for a person to read. Code is any file with a code extension
 outside the test folders; a change only to docs or config needs no proof.
 
+## Debt: it does not grow in what a change touches
+
+Code written fast works on the screen and leaves debt behind: a block copied instead of shared, files and
+functions that keep growing, a type check switched off to make an error go away, a new module no test
+reaches, a package added and never used. With `"debt"`, soz-guard counts these per file, the same way every
+time, and a change may not raise a count in a file it touches. The debt already there stays (cleaning it
+is other work); new debt does not come in unseen.
+
+```json
+{
+  "debt": {
+    "mode": "require",
+    "maxFileLines": 400,
+    "maxFunctionLines": 80,
+    "duplicateLines": 8
+  }
+}
+```
+
+What is counted, per file:
+
+| Measure | What goes up |
+| --- | --- |
+| `duplicate` | lines in a block of `duplicateLines` lines (blank lines, lone brackets and imports left out) that is also somewhere else |
+| `large-file` | lines over `maxFileLines` |
+| `large-function` | lines over `maxFunctionLines`, summed over the functions that are over it (brace languages and Python) |
+| `type-escape` | `any`, `@ts-ignore`, `@ts-nocheck`, `@ts-expect-error`, `eslint-disable`; in Python `# type: ignore`, `# noqa`, `# pylint: disable` |
+| `unfinished` | what the static rules find (TODO, empty function, swallowed error, ...), across the whole file |
+| `untested` | a JS/TS or Python source file that no test file imports, directly or through other code |
+| `unused-dependency` | packages in `package.json` `"dependencies"` that no code imports and no script names |
+
+- **Before and now.** "Before" is the code the change started from: the session's start in the hook,
+  HEAD for `soz-guard check`, the base in CI. There is no separate record to keep or to get out of date.
+  A renamed file is compared with what it was renamed from.
+- **When it goes up.** With `"require"`, the agent is told what went up, where, and what to do about it:
+  share the copied code, split what grew too long, type it instead of switching the check off. If a count
+  really has to go up (a file that has to grow), the agent stops and says so, and a person accepts it with
+  `soz-guard accept "<why>"`, exactly as with a change to the tests. Once told, the agent may stop and hand
+  it over without being stopped again for the same thing. With `"report"`, it is said and the work is not
+  held. `"off"` (the default) counts nothing.
+- **Where the project stands.** `soz-guard debt` counts the whole project the same way, worst files first,
+  whatever the mode: a way to see the debt before turning the ratchet on (`--json`, `--top N`).
+- **Tuning.** `"disable"` takes measures not to count (`["large-file"]`); `"exclude"` takes globs of
+  files not to count (generated code), on top of the top-level `"exclude"`.
+
+Plainly: these are counts, not judgement. Whether an abstraction is right, whether names are good, whether
+the architecture holds are not counted the same way every time, so they are not counted at all. Moving a
+block from one file to another can count as a copy until the old one is gone; a file a test runs as a
+separate process, not by importing it, counts as untested; code inside `.html` files is not read. Each is
+a count a person can accept with a reason.
+
 ## The criteria
 
 What "finished" means is defined by the tests, the CI configuration and `.soz-guard.json`. These
@@ -647,6 +698,7 @@ soz-guard scan               # the static rules only
 soz-guard log                # the last verdicts, hook decisions and acceptances
 soz-guard log --verify       # whether the log's chain is intact
 soz-guard proof --none "<why>"   # the agent: this change does not change behaviour, so no test shows it
+soz-guard debt               # the whole project's debt, counted as the "debt" check counts it, worst files first
 ```
 
 ## What it guards against, and what it does not

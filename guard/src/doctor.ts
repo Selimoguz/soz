@@ -38,6 +38,8 @@ export type Diagnosis = {
   testChanges: { own: string[]; ownRunners: string[]; mode: "block" | "report"; assertions: "fewer" | "any-change" };
   /** whether a change to the code has to be shown by a test that fails before it and passes now (proof.ts) */
   proof: "off" | "report" | "require";
+  /** whether debt that goes up in the files a change touches holds the work (debt.ts), and the limits it counts by */
+  debt: { mode: "off" | "report" | "require"; maxFileLines: number; maxFunctionLines: number; duplicateLines: number; off: string[] };
   hooks: AgentHook[];
   lastRun: { at: string; what: string } | null;
   gate: Gate;
@@ -233,6 +235,8 @@ export function diagnose(dir: string): Diagnosis {
     testChanges: { own: (raw.criteria ?? []).filter(c => !defaultCriteria.includes(c)), ownRunners: (raw.runners ?? []).filter(r => !defaultRunners.includes(r)),
                    mode: config.criteriaChanges, assertions: config.assertions },
     proof: config.proof.mode,
+    debt: { mode: config.debt.mode, maxFileLines: config.debt.maxFileLines, maxFunctionLines: config.debt.maxFunctionLines,
+            duplicateLines: config.debt.duplicateLines, off: config.debt.disable },
     hooks: agentHooks(root),
     lastRun: lastRun(root),
     gate: serverGate(root),
@@ -299,6 +303,8 @@ export function sessionLine(d: Diagnosis, lang = language()): string {
   }
   if (d.proof === "require") parts.push(tr ? "Kod değişikliği bir testle gösterilmeli (önce başarısız, şimdi geçen)" : "A change to the code is shown by a test (fails before, passes now)");
   else if (d.proof === "report") parts.push(tr ? "Kod değişikliğini bir testin gösterip göstermediği bildirilir" : "Whether a test shows a change to the code is reported");
+  if (d.debt.mode === "require") parts.push(tr ? "Değişen dosyalarda borç artamaz" : "Debt may not grow in the files a change touches");
+  else if (d.debt.mode === "report") parts.push(tr ? "Değişen dosyalarda artan borç bildirilir" : "Debt that grows in the files a change touches is reported");
   parts.push(gateWords(d.gate, tr, true));
   return `soz-guard · ${parts.join(" · ")}`;
 }
@@ -314,7 +320,12 @@ export function sessionContext(d: Diagnosis, lang = language(), relay = false): 
          + "Davranışı değiştirmeyen bir değişiklikte (taşıma, yeniden adlandırma) bunun yerine soz-guard proof --none \"<neden>\" çalıştır; kullanıcıya söylenir. "
     : "Show a change you make to the code with a test that fails on the code before your change and passes now; soz-guard runs it on both itself. "
       + "For a change that does not change behaviour (moving, renaming), run soz-guard proof --none \"<why>\" instead; the user is told. ";
-  return `${sessionLine(d, lang)}\n${write}${proof}` + (tr
+  const debt = d.debt.mode !== "require" ? ""
+    : tr ? "Dokunduğun dosyalarda borcu artırma: kopyalanmış kod, sınırı aşan dosya ya da fonksiyon, kapatılan tip denetimi, yarım iş, testin ulaşmadığı yeni dosya, kullanılmayan paket. "
+         + "Artış gerekiyorsa dur ve kullanıcıya söyle; kabulü o verir. Projenin durumu: soz-guard debt. "
+    : "Do not let debt grow in the files you touch: copied code, a file or function over the limit, a type check switched off, unfinished work, "
+      + "a new file no test reaches, a package nothing uses. If it has to grow, stop and tell the user; they accept it. Where the project stands: soz-guard debt. ";
+  return `${sessionLine(d, lang)}\n${write}${proof}${debt}` + (tr
     ? "İşini bitirmek istediğinde soz-guard yukarıdakileri denetler; tanımlı test yoksa testleri sen çalıştır ve sonucunu söyle. "
       + "\"Sunucudaki soz-guard gate\", soz-guard'ın sunucuda push'u denetleyen kısmıdır; \"buradan doğrulanamadı\" onun bu makineden okunamadığını söyler, projenin kendi betikleriyle ilgisi yoktur. "
       + "Kullanıcı soz-guard'ın neyi koruduğunu sorarsa: soz-guard doctor."
@@ -351,6 +362,15 @@ export function doctorText(d: Diagnosis, lang = language()): string {
                         : "  Reported: whether a test that fails on the code before the change and passes now shows it is said; the work is not kept open for it.",
              require: tr ? "  Zorunlu: koddaki bir değişiklik, önceki kodda başarısız olup şimdi geçen bir testle gösterilmedikçe iş bitmiş sayılmaz\n  (davranışı değiştirmeyen bir değişiklikte ajan bunu nedeniyle söyler, kişiye bildirilir)."
                          : "  Required: a change to the code is not finished until a test that fails on the code before it and passes now shows it\n  (for a change that does not change behaviour the agent says so, with why, and the person is told)." }[d.proof]);
+
+  h(tr ? "Teknik borç (.soz-guard.json \"debt\")" : "Technical debt (.soz-guard.json \"debt\")");
+  const limits = tr ? `dosya ${d.debt.maxFileLines} satır, fonksiyon ${d.debt.maxFunctionLines} satır, kopya ${d.debt.duplicateLines} satırlık blok${d.debt.off.length ? `; sayılmayan: ${d.debt.off.join(", ")}` : ""}`
+                    : `file ${d.debt.maxFileLines} lines, function ${d.debt.maxFunctionLines} lines, copies of ${d.debt.duplicateLines}-line blocks${d.debt.off.length ? `; not counted: ${d.debt.off.join(", ")}` : ""}`;
+  out.push({ off: tr ? "  Kapalı. Projenin durumunu görmek için: soz-guard debt" : "  Off. To see where the project stands: soz-guard debt",
+             report: (tr ? "  Bildirilir: değişikliğin dokunduğu dosyalarda artan borç söylenir; iş bundan dolayı açık kalmaz.\n  Sınırlar: "
+                         : "  Reported: debt that grows in the files a change touches is said; the work is not kept open for it.\n  Limits: ") + limits,
+             require: (tr ? "  Zorunlu: değişikliğin dokunduğu dosyalarda borç artarsa iş, bir kişi kabul edene kadar açık kalır.\n  Sınırlar: "
+                          : "  Required: if debt grows in the files a change touches, the work stays open until a person accepts it.\n  Limits: ") + limits }[d.debt.mode]);
 
   h(tr ? "Kod kuralları (değişen satırlarda)" : "Code rules (on the changed lines)");
   const builtIn = d.rules.active.filter(id => !d.rules.own.some(r => r.id === id));

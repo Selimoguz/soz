@@ -44,6 +44,8 @@ export type Config = {
   assertions: "fewer" | "any-change";
   /** A change to the code shown by a test that fails on the code before it and passes now (proof.ts). */
   proof: ProofConfig;
+  /** Debt does not grow: per-file counts a change may not raise (debt.ts). */
+  debt: DebtConfig;
 };
 
 /** MODE: "off" (default), "report" (said, the verdict unchanged) or "require" (no proof keeps the work open).
@@ -51,6 +53,17 @@ export type Config = {
  * report's path in for {junit}. LINK: folders the code before the change is given from the working tree
  * (dependencies, which git does not keep). */
 export type ProofConfig = { mode: "off" | "report" | "require"; run: string; link: string[]; timeoutSeconds: number };
+
+/** What debt.ts counts per file. */
+export const DEBT_MEASURES = ["duplicate", "large-file", "large-function", "type-escape", "unfinished", "untested", "unused-dependency"] as const;
+export type Measure = typeof DEBT_MEASURES[number];
+/** MODE: "off" (default), "report" (counted and said, the verdict unchanged) or "require" (a count that goes up
+ * in a file the change touched keeps the work open until it comes down or a person accepts it). */
+export type DebtConfig = {
+  mode: "off" | "report" | "require";
+  maxFileLines: number; maxFunctionLines: number; duplicateLines: number;
+  disable: Measure[]; exclude: string[];
+};
 
 export const CONFIG_FILE = ".soz-guard.json";
 
@@ -76,7 +89,8 @@ export function configAt(root: string, rev: string): { config: Config; text: str
 export function parseConfig(text: string | null): Config {
   const config: Config = { rules: [...defaultRules], exclude: [...defaultExclude], disable: [], maxBlocks: 3,
                            checks: [], criteria: [...defaultCriteria], runners: [...defaultRunners], criteriaChanges: "block", assertions: "fewer",
-                           proof: { mode: "off", run: "", link: ["node_modules"], timeoutSeconds: 300 } };
+                           proof: { mode: "off", run: "", link: ["node_modules"], timeoutSeconds: 300 },
+                           debt: { mode: "off", maxFileLines: 400, maxFunctionLines: 80, duplicateLines: 8, disable: [], exclude: [] } };
   if (text === null) return config;
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch (e) { throw new Error(`${CONFIG_FILE} is not valid JSON: ${(e as Error).message}`); }
@@ -84,7 +98,22 @@ export function parseConfig(text: string | null): Config {
     rules: Rule[]; exclude: string[]; disable: string[]; maxBlocks: number;
     checks: Check[]; criteria: string[]; runners: string[]; criteriaChanges: string; assertions: string;
     proof: Partial<ProofConfig>;
+    debt: Partial<DebtConfig>;
   }>;
+  if (j.debt !== undefined) {
+    const d = j.debt;
+    if (!d || typeof d !== "object") throw new Error(`${CONFIG_FILE}: "debt" is an object: ${JSON.stringify(d)}`);
+    if (d.mode !== undefined && !["off", "report", "require"].includes(d.mode))
+      throw new Error(`${CONFIG_FILE}: "debt.mode" is "off", "report" or "require", not ${JSON.stringify(d.mode)}`);
+    for (const k of ["maxFileLines", "maxFunctionLines", "duplicateLines"] as const)
+      if (d[k] !== undefined && !(Number.isInteger(d[k]) && (d[k] as number) > 0))
+        throw new Error(`${CONFIG_FILE}: "debt.${k}" is a whole number above 0: ${JSON.stringify(d[k])}`);
+    if (d.disable !== undefined && (!Array.isArray(d.disable) || d.disable.some(m => !(DEBT_MEASURES as readonly string[]).includes(m))))
+      throw new Error(`${CONFIG_FILE}: "debt.disable" lists measures among ${DEBT_MEASURES.join(", ")}: ${JSON.stringify(d.disable)}`);
+    if (d.exclude !== undefined && (!Array.isArray(d.exclude) || d.exclude.some(g => typeof g !== "string")))
+      throw new Error(`${CONFIG_FILE}: "debt.exclude" is a list of glob patterns: ${JSON.stringify(d.exclude)}`);
+    config.debt = { ...config.debt, ...d } as DebtConfig;
+  }
   if (j.proof !== undefined) {
     const p = j.proof;
     if (!p || typeof p !== "object") throw new Error(`${CONFIG_FILE}: "proof" is an object: ${JSON.stringify(p)}`);

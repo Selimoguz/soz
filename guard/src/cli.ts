@@ -33,6 +33,7 @@ import { startSession, readBaseline, snapshotTree, readTouched, recordTouched, r
 import { MARK, machineCommand, isThisSozGuard, powershellCommand, hookBody } from "./guard.ts";
 import { gate } from "./gate.ts";
 import { declareNoBehaviourChange, proofReport } from "./proof.ts";
+import { measure, worktree, inventoryReport } from "./debt.ts";
 import { manifestOf, digestOf } from "./package.ts";
 import { diagnose, diagnoseServer, doctorText, serverText, sessionLine, sessionContext, language } from "./doctor.ts";
 
@@ -364,8 +365,8 @@ function logCommand(args: string[]): number {
   const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(l => l.trim()) : [];
   for (const l of lines.slice(-Number(flag(args, "--last") ?? 20))) {
     try {
-      const e = JSON.parse(l) as { seq: number; at: string; event: string; state?: string; decision?: string; reason?: string; source?: string; findings?: unknown[]; criteria?: unknown[]; deferred?: unknown[]; checks?: { name: string; status: string }[]; proof?: { state: string } };
-      const what = e.event === "verdict" ? `${e.state} (${e.source}): ${e.findings?.length ?? 0} unfinished, ${e.criteria?.length ?? 0} criteria${e.deferred?.length ? `, ${e.deferred.length} left on the agent's word` : ""}${e.checks?.length ? ", " + e.checks.map(c => `${c.name} ${c.status}`).join(", ") : ""}${e.proof ? `, proof ${e.proof.state}` : ""}`
+      const e = JSON.parse(l) as { seq: number; at: string; event: string; state?: string; decision?: string; reason?: string; source?: string; findings?: unknown[]; criteria?: unknown[]; deferred?: unknown[]; checks?: { name: string; status: string }[]; proof?: { state: string }; debt?: unknown[] };
+      const what = e.event === "verdict" ? `${e.state} (${e.source}): ${e.findings?.length ?? 0} unfinished, ${e.criteria?.length ?? 0} criteria${e.deferred?.length ? `, ${e.deferred.length} left on the agent's word` : ""}${e.checks?.length ? ", " + e.checks.map(c => `${c.name} ${c.status}`).join(", ") : ""}${e.proof ? `, proof ${e.proof.state}` : ""}${e.debt?.length ? `, debt up in ${e.debt.length}` : ""}`
         : e.event === "hook" ? e.decision : e.event === "accept" ? `accepted: ${e.reason}`
         : e.event === "proof-none" ? `the agent says its change does not change behaviour: ${e.reason}` : e.event;
       process.stdout.write(`${String(e.seq).padStart(4)}  ${e.at}  ${e.event.padEnd(7)}  ${what}\n`);
@@ -387,6 +388,22 @@ function proof(args: string[]): number {
   appendLog(root, { event: "proof-none", reason, tree: d.tree });
   process.stdout.write(`Noted for the working tree as it is now: ${reason}\n`
     + `The user is told when you finish. Any further edit voids it; a change that does change behaviour needs a test.\n`);
+  return 0;
+}
+
+/** soz-guard debt: the whole project's debt, counted as the verdict counts it in what a change touches (debt.ts).
+ * Works whatever debt.mode is: it is how a person sees where the project stands before turning the ratchet on. */
+function debt(args: string[]): number {
+  const root = repoRoot(process.cwd());
+  if (!root) throw new Error("not in a git repository");
+  const top = flag(args, "--top");
+  if (top !== undefined && !/^[1-9][0-9]*$/.test(top)) throw new Error("--top is a whole number above 0");
+  const counts = measure(worktree(root), loadConfig(root));
+  if (args.includes("--json")) {
+    process.stdout.write(JSON.stringify(Object.fromEntries(counts), null, 2) + "\n");
+    return 0;
+  }
+  process.stdout.write(inventoryReport(counts, top ? Number(top) : 10));
   return 0;
 }
 
@@ -414,7 +431,7 @@ async function accept(args: string[]): Promise<number> {
   const last = existsSync(lastPath) ? JSON.parse(readFileSync(lastPath, "utf8")) as { criteria: { file: string; kind: string; detail: string; evidence: string }[]; at: string } : null;
   const criteria = last?.criteria ?? [];
   if (!criteria.length) { process.stdout.write("Nothing to accept: the last verdict found no change to what counts as finished.\n"); return 0; }
-  process.stdout.write(`The last verdict (${last!.at}) stopped on these changes to what counts as finished:\n${criteria.map(c => `  ${c.file}  [${c.kind}] ${c.detail}`).join("\n")}\n`);
+  process.stdout.write(`The last verdict (${last!.at}) stopped on these changes to what counts as finished${criteria.some(c => c.kind === "debt") ? " (debt: counts that went up)" : ""}:\n${criteria.map(c => `  ${c.file}  [${c.kind}] ${c.detail}`).join("\n")}\n`);
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const answer = await new Promise<string>(res => rl.question("Accept them? Type the whole word yes: ", a => { rl.close(); res(a); }));
   if (answer.trim().toLowerCase() !== "yes") {
@@ -423,7 +440,7 @@ async function accept(args: string[]): Promise<number> {
   }
   writeOwn(root, "accepted.json", { criteria: criteriaFingerprint(criteria as never), reason, at: new Date().toISOString() });
   appendLog(root, { event: "accept", reason, criteria: criteria.map(c => `${c.file} ${c.kind}`), fingerprint: criteriaFingerprint(criteria as never) });
-  process.stdout.write("Accepted, for exactly these changes; any further change to the tests or rules needs accepting again.\n");
+  process.stdout.write("Accepted, for exactly these changes; any further change to the tests or rules, or debt that goes up again, needs accepting again.\n");
   return 0;
 }
 
@@ -683,6 +700,7 @@ async function main(argv: string[]): Promise<number> {
   if (cmd === "replay") return replay(rest);
   if (cmd === "accept") return accept(rest);
   if (cmd === "proof") return proof(rest);
+  if (cmd === "debt") return debt(rest);
   if (cmd === "log") return logCommand(rest);
   if (cmd === "gate") return gate(rest);
   if (cmd === "digest") return digest(rest);
@@ -694,7 +712,7 @@ async function main(argv: string[]): Promise<number> {
     else process.stdout.write(findings.length ? `Unfinished work in what changed:\n${report(findings)}\n` : "Nothing unfinished in what changed.\n");
     return findings.length ? 1 : 0;
   }
-  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" | proof --none "<why>" | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
+  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" | proof --none "<why>" | debt [--json] [--top N] | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
   return 2;
 }
 
