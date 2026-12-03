@@ -319,7 +319,7 @@ with `actions/checkout`, set `fetch-depth: 0` (a shallow clone is said plainly, 
 
 **Run soz-guard in CI from a source the pull request cannot change**: a published version pinned by
 number, or a commit of soz-guard's own repository pinned by hash. Never from a copy inside the
-repository being checked, which the agent's branch could have edited. (`npx @sezeren/soz-guard@0.6.0 ci ...`, by
+repository being checked, which the agent's branch could have edited. (`npx @sezeren/soz-guard@0.7.0 ci ...`, by
 exact version; the package is scoped, so `npx soz-guard@...` would ask npm for a different package.)
 
 ## On the server: the gate in front of what goes live
