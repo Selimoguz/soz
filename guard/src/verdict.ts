@@ -25,6 +25,7 @@ import { matchesAny } from "./rules.ts";
 import { type Proof, proveChange, proofReport } from "./proof.ts";
 import { type DebtGrowth, debtGrowth, debtReport } from "./debt.ts";
 import { type Scope, scopeOf, scopeReport, commitTime } from "./scope.ts";
+import { sessionSince, snapshotTree } from "./session.ts";
 
 export type CheckResult = {
   name: string; run: string; status: "passed" | "failed" | "timeout" | "error";
@@ -220,7 +221,15 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
     for (const g of debt) criteria.push({ file: g.file, kind: "debt", evidence: sha256(JSON.stringify([g.file, g.measure, g.before, g.now, g.detail])),
                                           detail: `${g.measure} ${g.before} -> ${g.now}${g.detail ? ` (${g.detail})` : ""}` });
   // The declared scope (scope.ts): with "require", what goes past it is the person's to accept, never the agent's.
-  const scope = o.scope !== false ? scopeOf(root, range, o.since !== undefined ? o.since : commitTime(root, range.base), diff, before.config) ?? undefined : undefined;
+  // Run by hand after a session (check, accept), it is the session's scope, from where the session began: what a
+  // person had changed before it is not the agent's. With no session begun since the base, from the base.
+  const started = o.since === undefined && o.scope !== false && before.config.scope.mode !== "off"
+    ? sessionSince(root, commitTime(root, range.base)) : null;
+  const scopeRange = started ? { base: started.tree, head: range.head ?? snapshotTree(root, before.config.exclude) } : range;
+  const scope = o.scope !== false
+    ? scopeOf(root, scopeRange, started ? started.at : o.since !== undefined ? o.since : commitTime(root, range.base),
+              started ? readDiff(root, scopeRange, before.config.exclude) : diff, before.config) ?? undefined
+    : undefined;
   if (scope && before.config.scope.mode === "require")
     for (const f of scope.findings) criteria.push({ file: f.file, kind: "scope", evidence: sha256(JSON.stringify([f.kind, f.file, f.detail])), detail: `${f.kind}: ${f.detail}` });
   const committed = committedAcceptance(root, range);

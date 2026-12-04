@@ -54,6 +54,22 @@ export function readBaseline(root: string, session: string | undefined): Baselin
   catch { return null; }
 }
 
+/** The first session begun at or after SINCE (an instant, as git or the log writes it), or null: what a check
+ * run after a session's work compares the scope against, so that what was changed before it is not the agent's. */
+export function sessionSince(root: string, since: string | null): Baseline | null {
+  const dir = join(root, OWN_DIR, SESSIONS);
+  const from = since === null ? Number.NaN : Date.parse(since);
+  if (Number.isNaN(from) || !existsSync(dir)) return null;
+  const all: Baseline[] = [];
+  for (const f of readdirSync(dir).filter(f => /^[\w-]+\.json$/.test(f))) {   // not the .line, .touched, .pending files
+    try {
+      const b = JSON.parse(readFileSync(join(dir, f), "utf8")) as Baseline;
+      if (typeof b.tree === "string" && typeof b.at === "string" && Date.parse(b.at) >= from) all.push(b);
+    } catch { continue; }                                    // a baseline half written or broken is not one to judge by
+  }
+  return all.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))[0] ?? null;
+}
+
 /** At a session's start: record its baseline, unless it has one (a resumed session keeps its own). */
 export function startSession(root: string, session: string, exclude: string[], source = "startup"): Baseline {
   const existing = readBaseline(root, session);

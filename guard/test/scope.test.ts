@@ -202,6 +202,13 @@ const h4 = hook(task);
 const v4 = JSON.parse(read(".soz-guard/last.json")) as V;
 check("the hook judges only the task: the earlier change to stock.js is not past the agent's scope", h4.status === 0 && v4.state !== "open"
       && !kinds(v4).some(k => k.includes("stock.js")), `${h4.status} ${h4.stderr} ${JSON.stringify(v4.scope)}`);
+const c4 = verdict();
+check("soz-guard check after the session neither: the scope is the session's, and its first declaration is not a widening",
+      c4.state !== "open" && !kinds(c4).length, `${c4.state} ${JSON.stringify(c4.scope)}`);
+write("src/invoices/pdf.js", read("src/invoices/pdf.js") + "\n// totals are rounded once, at the end\n");
+const c5 = verdict();
+check("... while a file the agent changed past the scope still is", c5.state === "open" && kinds(c5).join() === "outside src/invoices/pdf.js",
+      `${c5.state} ${kinds(c5).join()}`);
 reset();
 
 console.log("\nThe rules and the command are read strictly");

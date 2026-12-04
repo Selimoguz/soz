@@ -265,8 +265,9 @@ What is shown:
   the agent may stop and hand it over. With `"report"`, findings are said and the work is not held.
   `"off"` (the default) checks nothing.
 - **No change, nothing held.** A session that changed nothing is not held for a missing declaration.
-- **The user's own changes are not the agent's.** In the hook, files already changed when the session
-  started are left out; only what changed after it counts.
+- **The user's own changes are not the agent's.** Files already changed when the session started are left
+  out; only what changed after it counts. `soz-guard check` and `accept` judge the scope from the first
+  session begun since the last commit, the same way as the hook.
 - **A new helper is not a finding.** Adding a function changes no existing signature.
 
 What is read reliably, and what is not:
