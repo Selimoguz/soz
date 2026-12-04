@@ -18,7 +18,8 @@ import { join } from "node:path";
 import { type Config, type Diff, type Range, OWN_DIR, gitShow } from "./scan.ts";
 import { matchesAny } from "./rules.ts";
 
-export type ScopeEntry = { at: string; tree: string; patterns: string[]; why: string };
+/** SESSION: the agent session that declared it (undefined in logs of earlier versions, which had none). */
+export type ScopeEntry = { at: string; tree: string; patterns: string[]; why: string; session?: string | null };
 export type ScopeFinding = {
   kind: "undeclared" | "everything" | "outside" | "widened" | "dependency" | "signature";
   file: string; detail: string;
@@ -46,8 +47,9 @@ export function readScope(root: string): ScopeEntry[] {
   for (const line of readFileSync(path, "utf8").split("\n")) {
     if (!line.includes('"event":"scope"')) continue;
     try {
-      const e = JSON.parse(line) as { event: string; at: string; tree: string; patterns: string[]; why?: string };
-      if (e.event === "scope" && Array.isArray(e.patterns) && typeof e.tree === "string") out.push({ at: e.at, tree: e.tree, patterns: e.patterns, why: e.why ?? "" });
+      const e = JSON.parse(line) as { event: string; at: string; tree: string; patterns: string[]; why?: string; session?: string | null };
+      if (e.event === "scope" && Array.isArray(e.patterns) && typeof e.tree === "string")
+        out.push({ at: e.at, tree: e.tree, patterns: e.patterns, why: e.why ?? "", ...("session" in e ? { session: e.session ?? null } : {}) });
     } catch { continue; }
   }
   return out;
@@ -154,14 +156,17 @@ function signatures(file: string, text: string | null): Map<string, string[]> | 
 // --- the scope of a change -------------------------------------------------------------------------------------
 
 /** The change's scope findings, or null when the scope is off or nothing changed (nothing to hold, declared or not). */
-export function scopeOf(root: string, range: Range, since: string | null, diff: Diff, config: Config): Scope | null {
+export function scopeOf(root: string, range: Range, since: string | null, diff: Diff, config: Config, session: string | null = null): Scope | null {
   if (config.scope.mode === "off") return null;
   const changed = [...diff.status.keys()].sort();
   if (!changed.length) return null;
   const baseTree = treeOf(root, range.base);
   // times compared as instants: the log writes UTC with milliseconds, git a commit's own offset, to the second
   const from = since === null ? null : Date.parse(since);
-  const entries = readScope(root).filter(e => from === null || Number.isNaN(from) || Date.parse(e.at) >= from);
+  // a session's own declarations; one made with no session to belong to is no session's. (A declaration from an
+  // earlier version, with no session recorded, counts by its time.)
+  const entries = readScope(root).filter(e => e.session !== undefined ? e.session !== null && e.session === session
+    : from === null || Number.isNaN(from) || Date.parse(e.at) >= from);
   const initial = entries.filter(e => e.tree === baseTree);
   const widenings = entries.filter(e => e.tree !== baseTree);
   const declared = [...new Set(initial.flatMap(e => e.patterns))];

@@ -2,7 +2,7 @@
 // first edit; a file past it, a widening, an everything-scope or none at all, an unnamed dependency or a changed
 // signature holds the work ("require") until a person accepts it, or is only said ("report").
 
-import { mkdtempSync, writeFileSync, readFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, readdirSync, statSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -31,14 +31,25 @@ const verdict = () => { const r = run(["check", "--json"]); try { return JSON.pa
 const kinds = (v: V) => (v.scope?.findings ?? []).map(f => `${f.kind} ${f.file}`).sort();
 const scope = (...args: string[]) => run(["scope", ...args]);
 let session = 0;
-const hook = (sid = `scope-${Date.now()}-${++session}`) => run(["hook"], JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: "Stop" }));
+/** The agent session of the task at hand (its start recorded by the SessionStart hook). */
+let current = "";
+const hook = (sid = current) => run(["hook"], JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: "Stop" }));
 const sessionStart = (sid: string) => run(["session-start"], JSON.stringify({ cwd: repo, session_id: sid, source: "startup", hook_event_name: "SessionStart" }));
-/** A new task: the declarations so far belong to earlier changes. Commits have whole seconds, so wait for the next one. */
-const nextTask = (config?: object) => {
+const newSession = () => { current = `task-${Date.now()}-${++session}`; sessionStart(current); return current; };
+/** A new task, in a new agent session (START false: none recorded): the sessions and declarations so far belong
+ * to earlier changes. Commits have whole seconds, so wait for the next one. */
+const nextTask = (config?: object, start = true) => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
   if (config) write(".soz-guard.json", JSON.stringify(config, null, 2) + "\n");
   git("add", "-A"); git("commit", "-q", "--allow-empty", "-m", "task");
+  current = "";
+  if (start) newSession();
 };
+/** The files under DIR, with their sizes and times: what changed in it. */
+const files = (dir: string): string[] => !existsSync(dir) ? [] : readdirSync(dir).flatMap(f => {
+  const p = join(dir, f), st = statSync(p);
+  return st.isDirectory() ? files(p) : [`${p} ${st.size} ${st.mtimeMs}`];
+}).sort();
 const reset = () => { git("checkout", "-q", "--", "."); git("clean", "-q", "-fd", "--", "src", "test"); };
 
 // A shop: the order list screen reads its rows from a query; a shared date formatter is used by invoices and reports too.
@@ -132,13 +143,14 @@ const widened = (v.scope?.findings ?? []).filter(f => f.kind === "widened");
 check("open: one widening finding names both files and the reason, no finding per file", v.state === "open" && widened.length === 1
       && widened[0].detail.includes("src/orders/query.js") && widened[0].detail.includes("src/invoices/pdf.js") && widened[0].detail.includes("the rows come from the query")
       && !kinds(v).some(k => k.startsWith("outside")), JSON.stringify(v.scope));
-const sid = `scope-told-${Date.now()}`;
+const sid = current;
 const h1 = hook(sid);
 check("the hook stops the agent once, telling it a widening does not clear itself", h1.status === 2 && h1.stderr.includes("does not clear it"), h1.stderr);
 const h2 = hook(sid);
 check("stopping again with nothing changed: let through, it waits for the person", h2.status === 0 && h2.stdout.includes("still waiting for you"), h2.stdout + h2.stderr);
 const last = JSON.parse(read(".soz-guard/last.json")) as V;
-writeFileSync(join(repo, ".soz-guard", "accepted.json"), JSON.stringify({ criteria: criteriaFingerprint(last.criteria as never), reason: "the invoice label change was asked for too", at: "now" }));
+// as soz-guard accept writes it (a person, in a terminal)
+writeFileSync(join(repo, ".soz-guard", "accepted.json"), JSON.stringify({ acceptances: [{ criteria: criteriaFingerprint(last.criteria as never), reason: "the invoice label change was asked for too", at: "now", session: sid }] }));
 v = verdict();
 check("a person accepts it with a reason: no longer open", v.state !== "open", JSON.stringify(v));
 write("src/reports/stock.js", read("src/reports/stock.js").replace("${s.sku}", "SKU ${s.sku}"));
@@ -191,11 +203,10 @@ const h3 = hook();
 check("the hook does not stop the agent for it", h3.status === 0, h3.stderr);
 reset();
 
-nextTask({ scope: { mode: "require" } });
+nextTask({ scope: { mode: "require" } }, false);
 console.log("\nA person's change before the task is not the agent's");
 write("src/reports/stock.js", read("src/reports/stock.js").replace("${s.sku}", "#${s.sku}"));
-const task = `scope-task-${Date.now()}`;
-sessionStart(task);
+const task = newSession();
 scope("src/orders/list.js");
 write("src/orders/list.js", LIST);
 const h4 = hook(task);
@@ -211,6 +222,91 @@ check("... while a file the agent changed past the scope still is", c5.state ===
       `${c5.state} ${kinds(c5).join()}`);
 reset();
 
+nextTask({ scope: { mode: "require" } });
+console.log("\nsoz-guard's snapshots stay in its own folder: nothing is written into .git (a sandbox may not let it)");
+// which objects are there, not their times: git may "freshen" one it already has rather than write it again
+// (and, where it may not, writes it to soz-guard's own folder instead)
+const objectNames = () => files(join(repo, ".git", "objects")).map(f => f.split(" ").slice(0, 2).join(" "));
+const objectsBefore = objectNames();
+const indexBefore = files(join(repo, ".git")).filter(f => f.startsWith(`${join(repo, ".git", "index")} `));
+// git sees soz-guard's folder here: the declared .gitignore no longer leaves it out
+const own = scope("src/orders/list.js", ".gitignore");
+write(".gitignore", "node_modules/\n");
+write("src/orders/list.js", LIST);
+const ownV = verdict();
+const ownH = hook();
+check("soz-guard scope, check and the hook write no object into .git", own.status === 0 && JSON.stringify(objectNames()) === JSON.stringify(objectsBefore),
+      objectNames().filter(f => !objectsBefore.includes(f)).join("\n"));
+check("... and do not touch git's index", JSON.stringify(files(join(repo, ".git")).filter(f => f.startsWith(`${join(repo, ".git", "index")} `))) === JSON.stringify(indexBefore));
+check("... their snapshots are in .soz-guard/objects", files(join(repo, ".soz-guard", "objects")).length > 0);
+check("soz-guard's own files, seen by git, are never past the scope", ownV.state !== "open" && !kinds(ownV).length && ownH.status === 0, `${JSON.stringify(ownV.scope)} ${ownH.stderr}`);
+reset();
+
+nextTask({ scope: { mode: "require" } });
+console.log("\nTwo sessions in one folder: each judged from its own start, by its own declarations, never one for the other");
+const A = current;
+scope("src/orders/list.js", "src/invoices/pdf.js");              // the one session there is: A's
+write("src/orders/list.js", LIST);
+const B = newSession();
+const bothScope = scope("src/orders/list.js");
+check("soz-guard scope with two sessions and no --session: not recorded, both named", bothScope.status !== 0 && bothScope.stderr.includes("Not recorded")
+      && bothScope.stderr.includes(A) && bothScope.stderr.includes(B) && bothScope.stderr.includes("--session"), bothScope.stderr);
+const declB = scope("--session", B, "src/orders/list.js", "src/invoices/pdf.js");
+check("with --session it is that session's scope, from its own start", declB.status === 0 && declB.stdout.includes("this is the scope"), declB.stdout + declB.stderr);
+write("src/reports/stock.js", read("src/reports/stock.js").replace("${s.sku}", "SKU ${s.sku}"));   // past both scopes, after both began
+const both = run(["check"]);
+check("soz-guard check cannot tell which session is meant: it says so, names both, judges neither", both.status === 1 && both.stdout.includes("not judged")
+      && both.stdout.includes(A) && both.stdout.includes(B) && both.stdout.includes("--session"), both.stdout);
+const bothAccept = run(["accept", "the stock line was asked for"]);
+check("soz-guard accept does not pick one: nothing accepted, both named", bothAccept.status === 1 && bothAccept.stderr.includes("Nothing accepted")
+      && bothAccept.stderr.includes(A) && bothAccept.stderr.includes(B), bothAccept.stdout + bothAccept.stderr);
+type VE = V & { criteria: { kind: string; file: string; detail: string; evidence: string }[]; range: { base: string } };
+const forSession = (id: string) => JSON.parse(run(["check", "--session", id, "--json"]).stdout) as VE;
+const vA = forSession(A), vB = forSession(B);
+check("each session is judged from its own start: the same file past each one's scope", vA.state === "open" && vB.state === "open"
+      && kinds(vA).join() === "outside src/reports/stock.js" && kinds(vB).join() === "outside src/reports/stock.js" && vA.range.base !== vB.range.base,
+      `${kinds(vA)} | ${kinds(vB)}`);
+const hA = hook(A), hB = hook(B);
+check("... as the hook judges each of them", hA.status === 2 && hB.status === 2 && hA.stderr.includes("src/reports/stock.js") && hB.stderr.includes("src/reports/stock.js"),
+      hA.stderr + hB.stderr);
+const listing = run(["accept", "--session", A, "the stock line was asked for"]);
+check("soz-guard accept --session shows what it would accept, together as one set, before asking", listing.status === 2
+      && listing.stdout.includes("src/reports/stock.js") && listing.stdout.includes("accepted together, as one set") && listing.stderr.includes("needs a terminal"),
+      listing.stdout + listing.stderr);
+// what soz-guard accept --session A writes once the person types yes
+writeFileSync(join(repo, ".soz-guard", "accepted.json"), JSON.stringify({ acceptances: [{ criteria: criteriaFingerprint(vA.criteria as never), reason: "the stock line was asked for", at: "now", session: A }] }));
+check("accepted for A: A is no longer open", forSession(A).state !== "open", JSON.stringify(forSession(A).criteria));
+const vB2 = forSession(B), hB2 = hook(B);
+check("B's finding looks the same, but A's acceptance does not cover it", vB2.state === "open" && !(vB2 as unknown as { criteriaAccepted: string | null }).criteriaAccepted
+      && hB2.stdout.includes("still waiting for you") && !hB2.stdout.includes("accepted by a person"), `${vB2.state} ${hB2.stdout}`);
+reset();
+
+nextTask({ scope: { mode: "require" }, debt: { mode: "require" } }, false);
+console.log("\nNo record of the session's start: one finding, nothing charged to the agent");
+write("src/reports/stock.js", read("src/reports/stock.js").replace("${s.sku}", "#${s.sku}"));          // the person's, before
+write("src/orders/list.js", LIST + "// eslint-disable-next-line no-console\nconsole.log(orderList);\n");  // past no scope, and debt that went up
+const unrecorded = `unrecorded-${Date.now()}`;
+const n1 = hook(unrecorded);
+const nv = JSON.parse(read(".soz-guard/last.json")) as V & { unstarted?: string; debt?: unknown[] };
+check("require: open, on one finding that the scope and the debt could not be checked", n1.status === 2 && nv.state === "open"
+      && nv.criteria.length === 1 && nv.criteria[0].kind === "session" && (nv.unstarted ?? "").includes("start was not recorded")
+      && (nv.unstarted ?? "").includes("scope and debt"), `${n1.status} ${JSON.stringify(nv)}`);
+check("... no file charged to the agent as past the scope, and no debt", nv.scope === undefined && !nv.debt?.length && !n1.stderr.includes("outside the scope"), n1.stderr);
+check("... and the agent is told it is not its to fix", n1.stderr.includes("not yours to fix"), n1.stderr);
+const n2 = hook(unrecorded);
+check("told once, it may stop: it waits for the person", n2.status === 0 && n2.stdout.includes("still waiting for you"), n2.stdout + n2.stderr);
+const nc = run(["check"]);
+check("soz-guard check with no session begun since the commit: the same, and how to start the next session", nc.status === 1
+      && nc.stdout.includes("start was not recorded") && nc.stdout.includes("open a new session") && !nc.stdout.includes("outside the scope"), nc.stdout);
+reset();
+nextTask({ scope: { mode: "report" } }, false);
+write("src/orders/list.js", LIST);
+const r1 = hook(`unrecorded-report-${Date.now()}`);
+check("report: the hook lets the agent stop, and tells the user it could not be checked", r1.status === 0 && r1.stdout.includes("start was not recorded")
+      && r1.stdout.includes("reported, not held"), r1.stdout + r1.stderr);
+reset();
+nextTask({ scope: { mode: "require" } });
+
 console.log("\nThe rules and the command are read strictly");
 for (const [sc, what] of [[{ mode: "always" }, "scope.mode"], [{ mode: "require", files: ["src/**"] }, "files"]] as [object, string][]) {
   write(".soz-guard.json", JSON.stringify({ scope: sc }) + "\n");
@@ -224,7 +320,7 @@ const outside = scope("../elsewhere/x.js");
 check("a path outside the repository is refused", outside.status !== 0 && outside.stderr.includes("relative to its top folder"), outside.stderr);
 const list = scope();
 check("soz-guard scope with no pattern lists the declarations", list.status === 0 && list.stdout.includes("Scope declarations") && list.stdout.includes("src/orders/list.js"), list.stdout);
-check("the log shows each declaration and its reason", run(["log", "--last", "200"]).stdout.includes("why: the rows come from the query"), run(["log", "--last", "200"]).stdout);
+check("the log shows each declaration and its reason", run(["log", "--last", "1000"]).stdout.includes("why: the rows come from the query"), run(["log", "--last", "1000"]).stdout);
 const doc = run(["doctor"]);
 check("doctor says what the scope guards", doc.stdout.includes("Scope (.soz-guard.json \"scope\")") && doc.stdout.includes("The agent cannot clear them itself"), doc.stdout);
 

@@ -30,6 +30,8 @@ const verdict = () => { const r = run(["check", "--json"]); try { return JSON.pa
 const grew = (v: V, file: string, measure: string) => (v.debt ?? []).some(g => g.file === file && g.measure === measure && g.now > g.before);
 let session = 0;
 const hook = (sid = `debt-${Date.now()}-${++session}`) => run(["hook"], JSON.stringify({ cwd: repo, session_id: sid, hook_event_name: "Stop" }));
+/** An agent session begins: its start is recorded (without it, the hook charges no debt to the session). */
+const sessionStart = (sid: string) => { run(["session-start"], JSON.stringify({ cwd: repo, session_id: sid, source: "startup", hook_event_name: "SessionStart" })); return sid; };
 /** The owner sets the rules and commits them. */
 const owner = (debt: object) => { write(".soz-guard.json", JSON.stringify({ debt }, null, 2) + "\n"); git("add", "-A"); git("commit", "-q", "-m", "rules"); };
 const reset = () => { git("checkout", "-q", "--", "."); git("clean", "-q", "-fd", "--", "src", "test"); };
@@ -59,6 +61,7 @@ check("not open, and no debt went up", v.state !== "open" && (v.debt ?? []).leng
 reset();
 
 console.log("\nA block copied into another file: duplicate growth, held for a person");
+const sid = sessionStart(`debt-told-${Date.now()}`);
 write("src/label.ts", read("src/label.ts") + `\nexport function quote(items: { weight: number; volume: number }[]) {\n${BLOCK.join("\n")}\n  return yuvarlanmış;\n}\n`);
 v = verdict();
 check("open, the copy counted in the file that got it, with where the original is", v.state === "open" && grew(v, "src/label.ts", "duplicate")
@@ -69,7 +72,6 @@ check("soz-guard check says it under its own heading", human.stdout.includes("De
       && human.stdout.includes("[duplicate]"), human.stdout);
 
 console.log("\nThe hook: the agent is stopped once, told, then may hand it to the person");
-const sid = `debt-told-${Date.now()}`;
 const h1 = hook(sid);
 check("stopped, and told to bring it down or ask for soz-guard accept", h1.status === 2 && h1.stderr.includes("Bring these back down")
       && h1.stderr.includes("soz-guard accept"), h1.stderr);
@@ -120,11 +122,12 @@ reset();
 
 console.log("\nReport mode: said, never held");
 owner({ mode: "report", maxFunctionLines: 12, duplicateLines: 4 });
+const reportSession = sessionStart(`debt-report-${Date.now()}`);
 write("src/label.ts", read("src/label.ts") + "\nexport const loose = (y: any) => y;\n");
 v = verdict();
 check("not open, the growth listed, nothing to accept", v.state !== "open" && grew(v, "src/label.ts", "type-escape") && !v.criteria.some(c => c.kind === "debt"), JSON.stringify(v));
 check("soz-guard check says it is reported, not held", run(["check"]).stdout.includes("reported, not held"));
-const h3 = hook();
+const h3 = hook(reportSession);
 check("the hook does not stop the agent for it", h3.status === 0, h3.stderr);
 reset();
 

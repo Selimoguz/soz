@@ -179,10 +179,36 @@ const hasHead = (root: string): boolean => {
   try { git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]); return true; } catch { return false; }
 };
 
-/** The repository's top folder, or null if ROOT is not in a git repository. */
+/** The repository's top folder, or null if ROOT is not in a git repository. Once it is known, the git commands
+ * soz-guard runs can read its own objects too (ownObjects). */
 export function repoRoot(dir: string): string | null {
-  try { return git(dir, ["rev-parse", "--show-toplevel"]).trim(); } catch { return null; }
+  let root: string;
+  try { root = git(dir, ["rev-parse", "--show-toplevel"]).trim(); } catch { return null; }
+  readOwnObjects(root);
+  return root;
 }
+
+const PATH_SEP = process.platform === "win32" ? ";" : ":";
+
+/** Where soz-guard writes the git objects of its snapshots of the working tree (session.ts): under its own
+ * folder, never in the repository's .git, which an agent's sandbox may not let it write (Codex's does not). */
+export const ownObjects = (root: string) => join(root, ".soz-guard", "objects");
+
+/** Lets every git command this process runs read soz-guard's own objects, as alternates of the repository's. */
+export function readOwnObjects(root: string) {
+  const dir = ownObjects(root);
+  if (!existsSync(dir)) return;
+  const now = (process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES ?? "").split(PATH_SEP).filter(Boolean);
+  if (!now.includes(dir)) process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = [...now, dir].join(PATH_SEP);
+}
+
+/** The repository's own object folder, as an absolute path. */
+export function repoObjects(root: string): string {
+  const p = git(root, ["rev-parse", "--git-path", "objects"]).trim();
+  return /^([a-zA-Z]:)?[\\/]/.test(p) ? p : join(root, p);
+}
+
+export { PATH_SEP };
 
 /** FILE's text at REV (a commit or a tree), or null if it is not there. */
 export function gitShow(root: string, rev: string, file: string): string | null {
