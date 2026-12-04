@@ -46,7 +46,14 @@ export type Config = {
   proof: ProofConfig;
   /** Debt does not grow: per-file counts a change may not raise (debt.ts). */
   debt: DebtConfig;
+  /** What the change may touch, as the agent declared it before its first edit (scope.ts). */
+  scope: ScopeConfig;
 };
+
+/** MODE: "off" (default), "report" (said, the verdict unchanged) or "require" (a change outside the declared
+ * scope, a scope widened or never declared, an unplanned dependency or a changed signature keeps the work open
+ * until a person accepts it). */
+export type ScopeConfig = { mode: "off" | "report" | "require" };
 
 /** MODE: "off" (default), "report" (said, the verdict unchanged) or "require" (no proof keeps the work open).
  * RUN runs the given test files and writes a JUnit report: soz-guard puts the files in for {files} and the
@@ -90,7 +97,8 @@ export function parseConfig(text: string | null): Config {
   const config: Config = { rules: [...defaultRules], exclude: [...defaultExclude], disable: [], maxBlocks: 3,
                            checks: [], criteria: [...defaultCriteria], runners: [...defaultRunners], criteriaChanges: "block", assertions: "fewer",
                            proof: { mode: "off", run: "", link: ["node_modules"], timeoutSeconds: 300 },
-                           debt: { mode: "off", maxFileLines: 400, maxFunctionLines: 80, duplicateLines: 8, disable: [], exclude: [] } };
+                           debt: { mode: "off", maxFileLines: 400, maxFunctionLines: 80, duplicateLines: 8, disable: [], exclude: [] },
+                           scope: { mode: "off" } };
   if (text === null) return config;
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch (e) { throw new Error(`${CONFIG_FILE} is not valid JSON: ${(e as Error).message}`); }
@@ -99,6 +107,7 @@ export function parseConfig(text: string | null): Config {
     checks: Check[]; criteria: string[]; runners: string[]; criteriaChanges: string; assertions: string;
     proof: Partial<ProofConfig>;
     debt: Partial<DebtConfig>;
+    scope: Partial<ScopeConfig>;
   }>;
   if (j.debt !== undefined) {
     const d = j.debt;
@@ -113,6 +122,15 @@ export function parseConfig(text: string | null): Config {
     if (d.exclude !== undefined && (!Array.isArray(d.exclude) || d.exclude.some(g => typeof g !== "string")))
       throw new Error(`${CONFIG_FILE}: "debt.exclude" is a list of glob patterns: ${JSON.stringify(d.exclude)}`);
     config.debt = { ...config.debt, ...d } as DebtConfig;
+  }
+  if (j.scope !== undefined) {
+    const sc = j.scope;
+    if (!sc || typeof sc !== "object") throw new Error(`${CONFIG_FILE}: "scope" is an object: ${JSON.stringify(sc)}`);
+    if (sc.mode !== undefined && !["off", "report", "require"].includes(sc.mode))
+      throw new Error(`${CONFIG_FILE}: "scope.mode" is "off", "report" or "require", not ${JSON.stringify(sc.mode)}`);
+    const unknown = Object.keys(sc).filter(k => k !== "mode");
+    if (unknown.length) throw new Error(`${CONFIG_FILE}: "scope" has only "mode", not ${unknown.join(", ")}`);
+    config.scope = { ...config.scope, ...sc } as ScopeConfig;
   }
   if (j.proof !== undefined) {
     const p = j.proof;
@@ -161,10 +179,36 @@ const hasHead = (root: string): boolean => {
   try { git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]); return true; } catch { return false; }
 };
 
-/** The repository's top folder, or null if ROOT is not in a git repository. */
+/** The repository's top folder, or null if ROOT is not in a git repository. Once it is known, the git commands
+ * soz-guard runs can read its own objects too (ownObjects). */
 export function repoRoot(dir: string): string | null {
-  try { return git(dir, ["rev-parse", "--show-toplevel"]).trim(); } catch { return null; }
+  let root: string;
+  try { root = git(dir, ["rev-parse", "--show-toplevel"]).trim(); } catch { return null; }
+  readOwnObjects(root);
+  return root;
 }
+
+const PATH_SEP = process.platform === "win32" ? ";" : ":";
+
+/** Where soz-guard writes the git objects of its snapshots of the working tree (session.ts): under its own
+ * folder, never in the repository's .git, which an agent's sandbox may not let it write (Codex's does not). */
+export const ownObjects = (root: string) => join(root, ".soz-guard", "objects");
+
+/** Lets every git command this process runs read soz-guard's own objects, as alternates of the repository's. */
+export function readOwnObjects(root: string) {
+  const dir = ownObjects(root);
+  if (!existsSync(dir)) return;
+  const now = (process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES ?? "").split(PATH_SEP).filter(Boolean);
+  if (!now.includes(dir)) process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = [...now, dir].join(PATH_SEP);
+}
+
+/** The repository's own object folder, as an absolute path. */
+export function repoObjects(root: string): string {
+  const p = git(root, ["rev-parse", "--git-path", "objects"]).trim();
+  return /^([a-zA-Z]:)?[\\/]/.test(p) ? p : join(root, p);
+}
+
+export { PATH_SEP };
 
 /** FILE's text at REV (a commit or a tree), or null if it is not there. */
 export function gitShow(root: string, rev: string, file: string): string | null {
