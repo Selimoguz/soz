@@ -19,7 +19,7 @@
 //                                      installs the hooks (Claude Code by default), a .soz-guard.json and
 //                                      soz-guard's section in CLAUDE.md / AGENTS.md
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join, dirname, isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -34,6 +34,7 @@ import { MARK, machineCommand, isThisSozGuard, powershellCommand, hookBody } fro
 import { gate } from "./gate.ts";
 import { declareNoBehaviourChange, proofReport } from "./proof.ts";
 import { measure, worktree, inventoryReport } from "./debt.ts";
+import { readScope, scopePatterns, isEverything } from "./scope.ts";
 import { manifestOf, digestOf } from "./package.ts";
 import { diagnose, diagnoseServer, doctorText, serverText, sessionLine, sessionContext, language } from "./doctor.ts";
 
@@ -159,7 +160,7 @@ function hook(): number {
   // with the tracking hooks installed, a session answers only for the files it touched (several sessions,
   // one folder); a session that touched nothing answers for nothing
   const only = baseline && input.session_id && trackingInstalled(root) ? (readTouched(root, input.session_id) ?? new Set<string>()) : undefined;
-  const { verdict, config } = evaluate(dir, { range, only, guardBase: baseline?.guard, session: input.session_id, source: "hook" });
+  const { verdict, config } = evaluate(dir, { range, only, guardBase: baseline?.guard, session: input.session_id, source: "hook", ...(baseline ? { since: baseline.at } : {}) });
   // without a session id, one state per repository: two projects do not count each other's stops
   const key = input.session_id ? input.session_id.replace(/[^\w-]/g, "") : `default-${createHash("sha256").update(root).digest("hex").slice(0, 12)}`;
   const stateFile = join(tmpdir(), `soz-guard-${key}.json`);
@@ -316,7 +317,7 @@ function ci(args: string[]): number {
   const dirty = args.includes("--checks") ? filesOutside(root, base, "HEAD") : [];
   // "--criteria report": for a team that reviews changes to the tests in the pull request itself; the
   // checks run all the same
-  const { verdict } = evaluate(root, { range: { base, head: "HEAD" }, checks: args.includes("--checks") && !dirty.length, reuse: false, record: false,
+  const { verdict } = evaluate(root, { range: { base, head: "HEAD" }, checks: args.includes("--checks") && !dirty.length, reuse: false, record: false, scope: false,
                                        ...(criteriaMode ? { criteriaChanges: criteriaMode as "block" | "report" } : {}) });
   // the checks were asked for and could not run on exactly the branch: no answer, so not finished
   if (dirty.length && finished(verdict.state)) verdict.state = "unverified";
@@ -339,7 +340,7 @@ function replay(args: string[]): number {
   const rows = commits.map(c => {
     let parent: string;
     try { parent = gitOut(root, ["rev-parse", "--verify", "--quiet", `${c}^`]); } catch { parent = EMPTY_TREE; }
-    const { verdict } = evaluate(root, { range: { base: parent, head: c }, checks: false, record: false });
+    const { verdict } = evaluate(root, { range: { base: parent, head: c }, checks: false, record: false, scope: false });
     return { commit: c.slice(0, 10), subject: gitOut(root, ["log", "-1", "--format=%s", c]), state: verdict.state,
              unfinished: verdict.findings.length, criteria: verdict.criteria.length, findings: verdict.findings, criteriaChanges: verdict.criteria };
   });
@@ -365,10 +366,11 @@ function logCommand(args: string[]): number {
   const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(l => l.trim()) : [];
   for (const l of lines.slice(-Number(flag(args, "--last") ?? 20))) {
     try {
-      const e = JSON.parse(l) as { seq: number; at: string; event: string; state?: string; decision?: string; reason?: string; source?: string; findings?: unknown[]; criteria?: unknown[]; deferred?: unknown[]; checks?: { name: string; status: string }[]; proof?: { state: string }; debt?: unknown[] };
-      const what = e.event === "verdict" ? `${e.state} (${e.source}): ${e.findings?.length ?? 0} unfinished, ${e.criteria?.length ?? 0} criteria${e.deferred?.length ? `, ${e.deferred.length} left on the agent's word` : ""}${e.checks?.length ? ", " + e.checks.map(c => `${c.name} ${c.status}`).join(", ") : ""}${e.proof ? `, proof ${e.proof.state}` : ""}${e.debt?.length ? `, debt up in ${e.debt.length}` : ""}`
+      const e = JSON.parse(l) as { seq: number; at: string; event: string; state?: string; decision?: string; reason?: string; source?: string; findings?: unknown[]; criteria?: unknown[]; deferred?: unknown[]; checks?: { name: string; status: string }[]; proof?: { state: string }; debt?: unknown[]; scope?: unknown[]; patterns?: string[]; why?: string };
+      const what = e.event === "verdict" ? `${e.state} (${e.source}): ${e.findings?.length ?? 0} unfinished, ${e.criteria?.length ?? 0} criteria${e.deferred?.length ? `, ${e.deferred.length} left on the agent's word` : ""}${e.checks?.length ? ", " + e.checks.map(c => `${c.name} ${c.status}`).join(", ") : ""}${e.proof ? `, proof ${e.proof.state}` : ""}${e.debt?.length ? `, debt up in ${e.debt.length}` : ""}${e.scope?.length ? `, ${e.scope.length} past the scope` : ""}`
         : e.event === "hook" ? e.decision : e.event === "accept" ? `accepted: ${e.reason}`
-        : e.event === "proof-none" ? `the agent says its change does not change behaviour: ${e.reason}` : e.event;
+        : e.event === "proof-none" ? `the agent says its change does not change behaviour: ${e.reason}`
+        : e.event === "scope" ? `${(e.patterns ?? []).join(" ")}${e.why ? `  (why: ${e.why})` : ""}` : e.event;
       process.stdout.write(`${String(e.seq).padStart(4)}  ${e.at}  ${e.event.padEnd(7)}  ${what}\n`);
     } catch { process.stdout.write(`      (unreadable line)\n`); }
   }
@@ -404,6 +406,37 @@ function debt(args: string[]): number {
     return 0;
   }
   process.stdout.write(inventoryReport(counts, top ? Number(top) : 10));
+  return 0;
+}
+
+/** soz-guard scope PATTERN... [--why "<why>"]: the agent says what it will change (scope.ts). Recorded in the
+ * chained log with the working tree as it is, which is what makes it the scope (nothing changed yet) or a
+ * widening (declared after a change, for a person to accept). With no pattern: the declarations so far. */
+function scope(args: string[]): number {
+  const root = repoRoot(process.cwd());
+  if (!root) throw new Error("not in a git repository");
+  const wi = args.indexOf("--why");
+  if (wi >= 0 && (args[wi + 1] === undefined || !args[wi + 1].trim())) throw new Error('--why needs the reason: --why "<why these files too>"');
+  const why = wi >= 0 ? args[wi + 1].trim() : "";
+  const patterns = scopePatterns(args.filter((a, i) => (wi < 0 || (i !== wi && i !== wi + 1)) && !a.startsWith("--")));
+  if (!patterns.length) {
+    const entries = readScope(root).slice(-10);
+    process.stdout.write(entries.length ? `Scope declarations (the last ${entries.length}):\n${entries.map(e => `  ${e.at}  ${e.patterns.join(" ")}${e.why ? `  (why: ${e.why})` : ""}`).join("\n")}\n`
+      : 'No scope declared. Before your first edit: soz-guard scope "<path or glob>"... [dep:<package>]\n');
+    return 0;
+  }
+  const tree = snapshotTree(root, loadConfig(root).exclude);
+  appendLog(root, { event: "scope", tree, patterns, ...(why ? { why } : {}) });
+  // whether this is before the first edit: the tree is still the one the change starts from (HEAD, or a session's start)
+  let head = "";
+  try { head = execFileSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); } catch { head = ""; }
+  const sessions = join(root, OWN_DIR, "sessions");
+  const starts = existsSync(sessions) ? readdirSync(sessions).filter(f => /^[\w-]+\.json$/.test(f)).map(f => readBaseline(root, f.slice(0, -5))?.tree) : [];
+  const first = tree === head || starts.includes(tree);
+  process.stdout.write(`Recorded: ${patterns.join(" ")}${why ? `  (why: ${why})` : ""}\n`
+    + (first ? "Nothing has changed yet, so this is the scope: a change outside it is held for the user.\n"
+      : "Files have already changed, so this widens the scope: it is recorded for the user, who accepts it; it does not clear\nwhat it covers by itself. Say why in your final message.\n")
+    + (patterns.some(isEverything) ? "This covers every file, so it says nothing about what will change: the user is told, and accepts it or not.\n" : ""));
   return 0;
 }
 
@@ -701,6 +734,7 @@ async function main(argv: string[]): Promise<number> {
   if (cmd === "accept") return accept(rest);
   if (cmd === "proof") return proof(rest);
   if (cmd === "debt") return debt(rest);
+  if (cmd === "scope") return scope(rest);
   if (cmd === "log") return logCommand(rest);
   if (cmd === "gate") return gate(rest);
   if (cmd === "digest") return digest(rest);
@@ -712,7 +746,7 @@ async function main(argv: string[]): Promise<number> {
     else process.stdout.write(findings.length ? `Unfinished work in what changed:\n${report(findings)}\n` : "Nothing unfinished in what changed.\n");
     return findings.length ? 1 : 0;
   }
-  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" | proof --none "<why>" | debt [--json] [--top N] | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
+  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" | proof --none "<why>" | debt [--json] [--top N] | scope PATTERN... [--why "<why>"] | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
   return 2;
 }
 

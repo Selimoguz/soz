@@ -24,6 +24,7 @@ import { type GuardState, guardState, guardChanges } from "./guard.ts";
 import { matchesAny } from "./rules.ts";
 import { type Proof, proveChange, proofReport } from "./proof.ts";
 import { type DebtGrowth, debtGrowth, debtReport } from "./debt.ts";
+import { type Scope, scopeOf, scopeReport, commitTime } from "./scope.ts";
 
 export type CheckResult = {
   name: string; run: string; status: "passed" | "failed" | "timeout" | "error";
@@ -45,6 +46,8 @@ export type Verdict = {
   proof?: Proof;
   /** Debt counts that went up in the files the change touched ("debt" in .soz-guard.json; debt.ts). */
   debt?: DebtGrowth[];
+  /** What changed against the scope the agent declared ("scope" in .soz-guard.json; scope.ts). */
+  scope?: Scope;
 };
 
 const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -138,6 +141,11 @@ export type EvaluateOptions = {
   /** How a criteria change counts, instead of the config's "criteriaChanges": ci --criteria, for a team that
    * reviews such changes in the pull request. With "report" the checks still run. */
   criteriaChanges?: "block" | "report";
+  /** When the change began (the session's start), for which scope declarations are this change's; without it,
+   * when the range's base was committed. */
+  since?: string | null;
+  /** Judge the declared scope (scope.ts). CI and replay leave it out: declarations live in the local log. */
+  scope?: boolean;
   /** For the log: which session, and what asked for the verdict. */
   session?: string;
   source?: string;
@@ -211,6 +219,10 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
   if (debt && before.config.debt.mode === "require")
     for (const g of debt) criteria.push({ file: g.file, kind: "debt", evidence: sha256(JSON.stringify([g.file, g.measure, g.before, g.now, g.detail])),
                                           detail: `${g.measure} ${g.before} -> ${g.now}${g.detail ? ` (${g.detail})` : ""}` });
+  // The declared scope (scope.ts): with "require", what goes past it is the person's to accept, never the agent's.
+  const scope = o.scope !== false ? scopeOf(root, range, o.since !== undefined ? o.since : commitTime(root, range.base), diff, before.config) ?? undefined : undefined;
+  if (scope && before.config.scope.mode === "require")
+    for (const f of scope.findings) criteria.push({ file: f.file, kind: "scope", evidence: sha256(JSON.stringify([f.kind, f.file, f.detail])), detail: `${f.kind}: ${f.detail}` });
   const committed = committedAcceptance(root, range);
   if (committed !== null)
     criteria.push({ file: ACCEPTED, kind: "guard", evidence: sha256(`${ACCEPTED}\n${committed}`),
@@ -263,7 +275,7 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
     : "unchecked";
 
   const verdict: Verdict = { state, change, config: configHash, at: new Date().toISOString(), range, findings, criteria, criteriaAccepted, checks, deferred,
-                            ...(foreign ? { foreign } : {}), ...(proof ? { proof } : {}), ...(debt ? { debt } : {}) };
+                            ...(foreign ? { foreign } : {}), ...(proof ? { proof } : {}), ...(debt ? { debt } : {}), ...(scope ? { scope } : {}) };
   if (o.record !== false) {
     writeOwn(root, "last.json", verdict);
     appendLog(root, {
@@ -275,6 +287,7 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
       ...(proof ? { proof: { state: proof.state, cases: proof.cases.filter(c => c.before === "fail" && c.now === "pass").map(c => c.name),
                              ...(proof.declared ? { declared: proof.declared.slice(0, 200) } : {}) } } : {}),
       ...(debt ? { debt: debt.map(g => `${g.file} ${g.measure} ${g.before}->${g.now}`) } : {}),
+      ...(scope ? { scope: scope.findings.map(f => `${f.kind} ${f.file}`) } : {}),
     });
   }
   return { root, config, verdict };
@@ -293,11 +306,20 @@ export function verdictReport(v: Verdict, forAgent: boolean): string {
   if (v.findings.length)
     parts.push(`Unfinished work in what changed:\n${v.findings.map(f => `  ${f.file}:${f.line}  [${f.rule}] ${f.text}`).join("\n")}`
       + (forAgent ? `\nFinish these. If one really has to stay unfinished, keep it, add "soz-guard: ignore <why>" to that line,\nand tell the user what is left and why. Do not hide it.` : ""));
-  const rules = v.criteria.filter(c => c.kind !== "debt");
+  const rules = v.criteria.filter(c => c.kind !== "debt" && c.kind !== "scope");
   if (rules.length)
     parts.push(`${v.criteriaAccepted ? "Changes to what counts as finished (accepted by a person: " + v.criteriaAccepted + ")" : "Changes to what counts as finished, which a person has to accept"}:\n`
       + rules.map(c => `  ${c.file}  [${c.kind}] ${c.detail}`).join("\n")
       + (forAgent && !v.criteriaAccepted ? `\nDo not weaken the tests, the CI or soz-guard's rules to get your work accepted. Undo this change, or, if it is\nright (a test that no longer applies), stop and ask the user: they accept it with  soz-guard accept "<why>"  in a terminal.` : ""));
+  // scope: as debt is, a hold with "require" (unless accepted), else only said
+  if (v.scope && (v.scope.findings.length || v.scope.uses.length)) {
+    const held = v.criteria.some(c => c.kind === "scope");
+    const holds = held && !v.criteriaAccepted;
+    if (forAgent ? holds : true)
+      parts.push(`${!v.scope.findings.length ? "Within the declared scope" : holds ? "Past the declared scope, which a person has to accept"
+          : held ? `Past the declared scope (accepted by a person: ${v.criteriaAccepted})` : "Past the declared scope (reported, not held)"}:\n`
+        + scopeReport(v.scope, forAgent, holds));
+  }
   // debt: as a hold ("require", unless accepted) or, with "report" or once accepted, only said
   if (v.debt?.length) {
     const holds = v.criteria.some(c => c.kind === "debt") && !v.criteriaAccepted;

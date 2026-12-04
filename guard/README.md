@@ -226,6 +226,65 @@ block from one file to another can count as a copy until the old one is gone; a 
 separate process, not by importing it, counts as untested; code inside `.html` files is not read. Each is
 a count a person can accept with a reason.
 
+## Scope: the change stays where the agent said it would
+
+An agent asked to fix one thing sometimes also "improves" a shared file, adds a package, or changes what a
+function takes. Each can be right, but nobody asked for it. With `"scope"`, the agent says what it will
+change before its first edit, and soz-guard compares the change with that, file by file, the same way every
+time.
+
+```json
+{
+  "scope": { "mode": "require" }
+}
+```
+
+```
+soz-guard scope "src/orders/**" "src/shared/format.js"          # before the first edit
+soz-guard scope "dep:date-fns"                                  # a new package the task needs
+soz-guard scope "src/invoices/pdf.js" "src/reports/stock.js" --why "<why these are needed too>"   # found later, all at once
+soz-guard scope                                                 # the declarations so far
+```
+
+What is shown:
+
+| Finding | When |
+| --- | --- |
+| `undeclared` | files changed and no scope declared before the first edit |
+| `everything` | a scope like `**` that covers every file |
+| `outside` | a changed file no declaration covers |
+| `widened` | a declaration made after the first edit, once for each, with the files and packages it covers and its reason |
+| `dependency` | a package added that no `dep:` names, even when the manifest file is in the scope |
+| `signature` | an existing function whose parameters changed, or that was removed or renamed, even when its file is in the scope |
+
+- **The scope is what was declared before the first edit.** A declaration made later is a widening: it is
+  recorded and shown with its reason, and it does not clear what it covers. Files found while working go in
+  one widening with one `--why`, not one per file.
+- **The agent cannot accept its own widening.** With `"require"`, each finding keeps the work open until a
+  person accepts it with `soz-guard accept "<why>"`, the same flow as for a change to the tests. Once told,
+  the agent may stop and hand it over. With `"report"`, findings are said and the work is not held.
+  `"off"` (the default) checks nothing.
+- **No change, nothing held.** A session that changed nothing is not held for a missing declaration.
+- **The user's own changes are not the agent's.** In the hook, files already changed when the session
+  started are left out; only what changed after it counts.
+- **A new helper is not a finding.** Adding a function changes no existing signature.
+
+What is read reliably, and what is not:
+
+| | Read | Not read |
+| --- | --- | --- |
+| New packages | `package.json` (`dependencies`, `devDependencies`, `peerDependencies`, `optionalDependencies`), `requirements*.txt`, `pom.xml` (`groupId:artifactId`), `go.mod` | other manifests (Gradle, `pyproject.toml`, `Cargo.toml`, `*.csproj`, ...) |
+| Signatures | JS/TS top-level `function`s and `const` arrow or function expressions; Python top-level `def` | class methods, nested functions, Java, C#, other languages |
+
+For a changed signature, soz-guard also lists files outside the scope where the same name appears. That is a
+name search: it finds some uses and misses others (a re-export, a call by string, another module with the
+same name). It is shown as a hint for the person, never as proof that nothing else is affected, and it never
+holds the work.
+
+Plainly: declarations are kept in the local log (`.soz-guard/log.jsonl`), so the scope is checked by the
+hook and by `soz-guard check`, not in CI or `replay`. Two agent sessions in one working tree share one log
+and are not told apart.
+
 ## The criteria
 
 What "finished" means is defined by the tests, the CI configuration and `.soz-guard.json`. These
@@ -699,6 +758,7 @@ soz-guard log                # the last verdicts, hook decisions and acceptances
 soz-guard log --verify       # whether the log's chain is intact
 soz-guard proof --none "<why>"   # the agent: this change does not change behaviour, so no test shows it
 soz-guard debt               # the whole project's debt, counted as the "debt" check counts it, worst files first
+soz-guard scope "<path or glob>"... [--why "<why>"]   # the agent: what this change will touch; later, one widening with its reason
 ```
 
 ## What it guards against, and what it does not
