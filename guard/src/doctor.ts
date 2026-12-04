@@ -315,7 +315,7 @@ export function sessionLine(d: Diagnosis, lang = language()): string {
 }
 
 /** For the agent, after the line: what the line means for its work. */
-export function sessionContext(d: Diagnosis, lang = language(), relay = false): string {
+export function sessionContext(d: Diagnosis, lang = language(), relay = false, session?: string): string {
   const tr = lang === "tr";
   const write = !relay ? ""
     : tr ? "Kullanıcının uygulaması bu satırı göstermiyor: ilk cevabının başına onu tek satır olarak, değiştirmeden yaz. "
@@ -330,11 +330,13 @@ export function sessionContext(d: Diagnosis, lang = language(), relay = false): 
          + "Artış gerekiyorsa dur ve kullanıcıya söyle; kabulü o verir. Projenin durumu: soz-guard debt. "
     : "Do not let debt grow in the files you touch: copied code, a file or function over the limit, a type check switched off, unfinished work, "
       + "a new file no test reaches, a package nothing uses. If it has to grow, stop and tell the user; they accept it. Where the project stands: soz-guard debt. ";
+  // the session is named in the command: with several sessions in one folder, a declaration is still this one's
+  const cmd = `soz-guard scope${session ? ` --session ${session}` : ""}`;
   const scope = d.scope === "off" ? ""
-    : tr ? "İlk düzenlemeden önce neyi değiştireceğini bildir: soz-guard scope \"<yol ya da glob>\"... (yeni paket gerekecekse dep:<paket>). "
-         + "Çalışırken başka dosyalar gerekirse hepsini tek seferde soz-guard scope \"<yollar>\"... --why \"<neden>\" ile ekle; bu genişletme kullanıcıya gider ve kabulü o verir. "
-    : "Before your first edit, declare what you will change: soz-guard scope \"<path or glob>\"... (dep:<package> for a new package). "
-      + "If you find more files are needed while working, add them all at once with soz-guard scope \"<paths>\"... --why \"<why>\"; that widening goes to the user, who accepts it. ";
+    : tr ? `İlk düzenlemeden önce neyi değiştireceğini bildir: ${cmd} \"<yol ya da glob>\"... (yeni paket gerekecekse dep:<paket>). `
+         + `Çalışırken başka dosyalar gerekirse hepsini tek seferde ${cmd} \"<yollar>\"... --why \"<neden>\" ile ekle; bu genişletme kullanıcıya gider ve kabulü o verir. `
+    : `Before your first edit, declare what you will change: ${cmd} \"<path or glob>\"... (dep:<package> for a new package). `
+      + `If you find more files are needed while working, add them all at once with ${cmd} \"<paths>\"... --why \"<why>\"; that widening goes to the user, who accepts it. `;
   return `${sessionLine(d, lang)}\n${write}${proof}${debt}${scope}` + (tr
     ? "İşini bitirmek istediğinde soz-guard yukarıdakileri denetler; tanımlı test yoksa testleri sen çalıştır ve sonucunu söyle. "
       + "\"Sunucudaki soz-guard gate\", soz-guard'ın sunucuda push'u denetleyen kısmıdır; \"buradan doğrulanamadı\" onun bu makineden okunamadığını söyler, projenin kendi betikleriyle ilgisi yoktur. "
