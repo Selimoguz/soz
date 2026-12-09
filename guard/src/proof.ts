@@ -23,7 +23,9 @@ import { snapshotTree } from "./session.ts";
 /** Test files, wherever a project keeps them: the default criteria that are tests (not CI, not the config). */
 export const TEST_FILES = ["**/test/**", "**/tests/**", "**/__tests__/**", "**/*.test.*", "**/*.spec.*", "**/*_test.*", "**/test_*.py"];
 
-export type ProofCase = { name: string; before: Outcome | "absent"; now: Outcome | "absent" };
+/** WHY: set when a case failed before and passes now but is no proof: the file could not load on the code
+ * before, or only the file as a whole was reported, so nothing shows that a behaviour was tested. */
+export type ProofCase = { name: string; before: Outcome | "absent"; now: Outcome | "absent"; why?: string };
 export type ProofState = "proven" | "missing" | "declared" | "unverified" | "not-needed";
 export type Proof = {
   state: ProofState;
@@ -75,8 +77,62 @@ function checkoutInto(root: string, rev: string, dir: string) {
   }
 }
 
+/** What a runner writes when a test file cannot be loaded at all (Node, pytest, vitest, jest, Python). */
+const LOAD_ERROR = /SyntaxError|does not provide an export named|is not exported|Cannot find module|Cannot find package|ERR_MODULE_NOT_FOUND|ERR_REQUIRE_ESM|Failed to (?:load|resolve import)|ModuleNotFoundError|ImportError|error while importing|collection failure|Test suite failed to run/;
+
+const unescape = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+
+/** For each test case in a JUnit report, the text of its failure or error (message and body), keyed as junitCases keys it. */
+function junitTexts(xml: string): Map<string, string> {
+  const texts = new Map<string, string>();
+  for (const m of xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)) {
+    const name = unescape(/\bname="([^"]*)"/.exec(m[1])?.[1] ?? "");
+    const cls = unescape(/\bclassname="([^"]*)"/.exec(m[1])?.[1] ?? "");
+    const body = m[2] ?? "";
+    const parts = [...body.matchAll(/<(?:failure|error)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:failure|error)>)/g)]
+      .map(f => `${unescape(/\bmessage="([^"]*)"/.exec(f[1])?.[1] ?? "")}\n${unescape(f[2] ?? "")}`);
+    if (parts.length) texts.set(cls ? `${cls} > ${name}` : name, parts.join("\n"));
+  }
+  return texts;
+}
+
+/** The first line of TEXT that is a load error, if there is one. */
+const loadError = (text: string) => text.replace(/\r/g, "").split("\n").map(l => l.trim()).find(l => LOAD_ERROR.test(l));
+
+const mentions = (text: string, file: string) => {
+  const t = text.replace(/\\/g, "/");
+  return t.includes(file) || new RegExp(`(^|[\\s/"'(:])${file.slice(file.lastIndexOf("/") + 1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(t);
+};
+
+/** Load errors in a run's shared OUTPUT, each given to a file only when the block it stands in (the lines
+ * around it, up to a blank line) names exactly one of FILES. An error no single file can be matched with is
+ * given to none: one run's output is shared by every file in it. */
+function outputLoadErrors(output: string, files: string[]): Map<string, string> {
+  const lines = output.replace(/\r/g, "").split("\n");
+  const found = new Map<string, string>();
+  lines.forEach((line, i) => {
+    if (!LOAD_ERROR.test(line)) return;
+    let from = i, to = i;
+    while (from > 0 && lines[from - 1].trim()) from--;
+    while (to < lines.length - 1 && lines[to + 1].trim()) to++;
+    const block = lines.slice(from, to + 1).join("\n");
+    const named = files.filter(f => mentions(block, f));
+    if (named.length === 1 && !found.has(named[0])) found.set(named[0], line.trim());
+  });
+  return found;
+}
+
+/** The case is a whole test file, not a test in it: its name is one of the test files (node --test reports a
+ * file with no node:test cases in it, or one that failed outside them, as a single case named by its path). */
+const fileName = (key: string, files: string[]) => {
+  const name = (key.includes(" > ") ? key.slice(key.lastIndexOf(" > ") + 3) : key).replace(/\\/g, "/").replace(/^\.\//, "");
+  return files.find(f => name === f || name.endsWith("/" + f) || f.endsWith("/" + name));
+};
+
+type Run = { cases: Map<string, Outcome>; texts: Map<string, string>; output: string };
+
 /** RUN with {files} and {junit} put in, in DIR: each test case's outcome, or why there is no answer. */
-function runTests(run: string, dir: string, files: string[], timeoutSeconds: number): { cases: Map<string, Outcome> } | { error: string } {
+function runTests(run: string, dir: string, files: string[], timeoutSeconds: number): Run | { error: string } {
   const out = mkdtempSync(join(tmpdir(), "soz-proof-junit-"));
   const report = join(out, "junit.xml");
   try {
@@ -86,7 +142,8 @@ function runTests(run: string, dir: string, files: string[], timeoutSeconds: num
     const tail = `${r.stdout ?? ""}${r.stderr ?? ""}`.replace(/\r/g, "").trim().split("\n").slice(-6).join("\n");
     if (r.error) return { error: r.error.message };
     if (!existsSync(report)) return { error: `no JUnit report was written to {junit} (exit ${r.status})${tail ? `: ${tail}` : ""}` };
-    return { cases: junitCases(readFileSync(report, "utf8")) };
+    const xml = readFileSync(report, "utf8");
+    return { cases: junitCases(xml), texts: junitTexts(xml), output: `${r.stdout ?? ""}\n${r.stderr ?? ""}` };
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
@@ -127,11 +184,39 @@ export function proveChange(root: string, base: string, diff: Diff, config: Conf
     const then = runTests(config.proof.run, before, tests, config.proof.timeoutSeconds);
     if ("error" in then) return { ...none, state: "unverified", detail: `the tests could not be run on the code before the change: ${then.error}` };
 
+    // A case counts only when it ran on the code before and failed there. A whole file reported as one case
+    // shows no such thing: it may not have loaded at all (it imports what the change adds), and node --test
+    // writes the same "test failed" either way. Only a test the report names, inside the file, shows a behaviour.
+    // test file -> its load error: from its own case in the report, or from the shared output only where the
+    // output names that file next to the error
+    const notLoaded = new Map<string, string>();
+    const failedFiles = [...then.cases].filter(([key, outcome]) => outcome !== "pass" && fileName(key, tests)).map(([key]) => key);
+    const inOutput = outputLoadErrors(then.output, failedFiles.map(k => fileName(k, tests)!));
+    for (const key of failedFiles) {
+      const file = fileName(key, tests)!;
+      const err = loadError(then.texts.get(key) ?? "") ?? inOutput.get(file);
+      if (err) notLoaded.set(file, err);
+    }
     const names = [...new Set([...now.cases.keys(), ...then.cases.keys()])].sort();
-    const cases: ProofCase[] = names.map(name => ({ name, before: then.cases.get(name) ?? "absent", now: now.cases.get(name) ?? "absent" }));
-    const shown = cases.filter(c => c.before === "fail" && c.now === "pass");
+    const cases: ProofCase[] = names.map(name => {
+      const c: ProofCase = { name, before: then.cases.get(name) ?? "absent", now: now.cases.get(name) ?? "absent" };
+      const file = fileName(name, tests);
+      if (file && c.before === "fail" && c.now === "pass")
+        c.why = notLoaded.has(file)
+          ? `it could not load on the code before the change (${notLoaded.get(file)}), so it tested no behaviour there`
+          : "it was reported only as the whole file (\"test failed\"), so whether it tested the behaviour could not be verified";
+      return c;
+    });
+    const shown = cases.filter(c => c.before === "fail" && c.now === "pass" && !c.why);
     if (shown.length) return { code, tests, cases: shown, state: "proven", detail: `${shown.length} test case(s) failed before the change and pass now` };
-    return { code, tests, cases, state: "missing", detail: "no test case fails on the code before the change and passes now" };
+    const said = [
+      ...[...notLoaded].map(([f, err]) => `${f} could not load on the code before the change (${err})`),
+      ...cases.filter(c => c.why && !notLoaded.has(fileName(c.name, tests)!))
+        .map(c => `${fileName(c.name, tests)} failed before and passes now only as a whole file, so whether it tested the behaviour could not be verified`),
+    ];
+    return { code, tests, cases, state: "missing",
+             detail: said.length ? `no test case is shown to fail on the behaviour before the change: ${said.join("; ")}`
+                                 : "no test case fails on the code before the change and passes now" };
   } finally {
     // the link first, so that removing the folder never reaches into the working tree's dependencies
     for (const l of config.proof.link) rmSync(join(before, l), { force: true });
@@ -150,10 +235,11 @@ export function proofReport(p: Proof, forAgent: boolean): string {
     return `No test shows the change to ${code}; the agent says it does not change behaviour: ${p.declared}`;
   if (p.state === "unverified")
     return `Whether a test shows the change could not be found out: ${p.detail}`;
-  const lines = p.cases.slice(0, 8).map(c => `  ${c.name}: before the change it ${WHAT[c.before]}, now it ${WHAT[c.now]}`);
+  const lines = p.cases.slice(0, 8).map(c => `  ${c.name}: before the change it ${WHAT[c.before]}, now it ${WHAT[c.now]}${c.why ? `; not a proof: ${c.why}` : ""}`);
   return `No test shows the change to ${code}: ${p.detail}.${lines.length ? "\n" + lines.join("\n") : ""}`
     + (forAgent ? `\nWrite a test that fails on the code as it was before your change and passes now: run as it was, it shows\n`
-        + `the bug or the missing behaviour; it has to load on that code too, so it fails rather than not running.\n`
+        + `the bug or the missing behaviour; it has to load on that code too, so it fails rather than not running,\n`
+        + `and be a test case the report names (node:test's test(), a pytest function), not a whole file run as a script.\n`
         + `If the change does not change behaviour (moving or renaming code), say so instead, and the user is told:\n`
         + `  soz-guard proof --none "<why the behaviour is the same>"` : "");
 }

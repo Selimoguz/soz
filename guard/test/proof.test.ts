@@ -127,6 +127,113 @@ const h4 = run(["hook"], JSON.stringify({ cwd: repo, hook_event_name: "Stop", se
 check("... with a test that fails on the session's start and passes now: let stop", h4.status === 0, h4.stdout + h4.stderr);
 reset();
 
+console.log("\nOnly the file as a whole failed before: whether the behaviour was tested cannot be verified");
+// a test file that is a plain script (no node:test cases): node's JUnit report has one case, the file, with
+// only "test failed" in it, whether the file did not load or an assertion failed. Here it did not load: it
+// imports a function the change adds (the shape of a real delivery that was let through on this).
+write("src/cart.js", FIX + "export const count = (lines) => lines.length;\n");
+write("test/plain-count.test.js", "import assert from \"node:assert\";\nimport { count } from \"../src/cart.js\";\nassert.equal(count([1, 2]), 2);\n");
+v = verdict();
+check("open, not proven: the file failed before and passes now, but nothing shows a behaviour was tested",
+      v.state === "open" && v.proof?.state === "missing" && v.proof.detail.includes("could not be verified"), JSON.stringify(v));
+check("... the case says why it is not a proof: reported only as the whole file",
+      !!v.proof?.cases.some(c => c.name.includes("plain-count.test.js") && c.before === "fail" && c.now === "pass"
+                                 && (c as Case & { why?: string }).why?.includes("only as the whole file")), JSON.stringify(v.proof?.cases));
+const plain = run(["check"]);
+check("a person reading the report is told the behaviour was not shown to be tested",
+      !plain.stdout.includes("Shown by a test") && plain.stdout.includes("whether it tested the behaviour could not be verified"), plain.stdout);
+reset();
+
+console.log("\nA test that runs on the code before and fails on the behaviour, then passes: shown");
+// the same new function, tested so that the file loads on the code before: the case runs and fails there
+write("src/cart.js", FIX + "export const count = (lines) => lines.length;\n");
+write("test/count-runs.test.js", "import test from \"node:test\";\nimport assert from \"node:assert\";\nimport * as cart from \"../src/cart.js\";\n"
+  + "test(\"counts the lines\", () => assert.equal(cart.count?.([1, 2]), 2));\n");
+v = verdict();
+check("proven: the named case ran and failed before, passes now", v.state !== "open" && v.proof?.state === "proven"
+      && v.proof.cases.length === 1 && v.proof.cases[0].name.includes("counts the lines")
+      && v.proof.cases[0].before === "fail" && v.proof.cases[0].now === "pass", JSON.stringify(v));
+reset();
+
+console.log("\nA load error the report shows is named, as the reason");
+// a project's own runner that writes the load error into the report, as pytest and vitest do
+const RUNNER = "import { writeFileSync } from \"node:fs\";\nimport { pathToFileURL } from \"node:url\";\nimport { resolve } from \"node:path\";\n"
+  + "const [junit, ...files] = process.argv.slice(2);\n"
+  + "const esc = (s) => String(s).replace(/&/g, \"&amp;\").replace(/</g, \"&lt;\").replace(/>/g, \"&gt;\").replace(/\"/g, \"&quot;\");\n"
+  + "const out = [];\n"
+  + "for (const f of files) {\n"
+  + "  let mod;\n"
+  + "  try { mod = await import(pathToFileURL(resolve(f)).href); }\n"
+  + "  catch (e) { out.push(\"<testcase classname=\\\"\" + esc(f) + \"\\\" name=\\\"\" + esc(f) + \"\\\"><error message=\\\"\" + esc(e.message) + \"\\\">\" + esc(e.stack) + \"</error></testcase>\"); continue; }\n"
+  + "  for (const [name, fn] of Object.entries(mod.tests ?? {})) {\n"
+  + "    try { await fn(); out.push(\"<testcase classname=\\\"\" + esc(f) + \"\\\" name=\\\"\" + esc(name) + \"\\\"/>\"); }\n"
+  + "    catch (e) { out.push(\"<testcase classname=\\\"\" + esc(f) + \"\\\" name=\\\"\" + esc(name) + \"\\\"><failure message=\\\"\" + esc(e.message) + \"\\\"/></testcase>\"); }\n"
+  + "  }\n"
+  + "}\n"
+  + "writeFileSync(junit, \"<testsuites>\" + out.join(\"\") + \"</testsuites>\\n\");\n";
+write("run-tests.mjs", RUNNER);
+write(".soz-guard.json", config("require", "node run-tests.mjs {junit} {files}"));
+git("add", "-A"); git("commit", "-q", "-m", "the project's own runner");
+write("src/cart.js", FIX + "export const count = (lines) => lines.length;\n");
+write("test/load.test.js", "import assert from \"node:assert\";\nimport { count } from \"../src/cart.js\";\n"
+  + "export const tests = { \"counts the lines\": () => assert.equal(count([1, 2]), 2) };\n");
+v = verdict();
+check("open, and the reason is the load error itself, from the report", v.state === "open" && v.proof?.state === "missing"
+      && v.proof.detail.includes("could not load on the code before the change") && v.proof.detail.includes("does not provide an export named 'count'"),
+      JSON.stringify(v));
+const loadTold = run(["check"]);
+check("... said to a person in those words", loadTold.stdout.includes("could not load on the code before the change")
+      && loadTold.stdout.includes("does not provide an export named 'count'"), loadTold.stdout);
+reset();
+
+console.log("\nTwo files fail before in one run: a load error in the shared output is the reason only for the file it names");
+// a runner that reports each file as one case with only "test failed" in the report, and writes the error to the
+// shared output: "named" puts the file's name above it (as vitest and jest do), "bare" does not
+const FILES_RUNNER = "import { writeFileSync } from \"node:fs\";\nimport { pathToFileURL } from \"node:url\";\nimport { resolve } from \"node:path\";\n"
+  + "const [mode, junit, ...files] = process.argv.slice(2);\n"
+  + "const out = [];\n"
+  + "for (const f of files) {\n"
+  + "  try { await import(pathToFileURL(resolve(f)).href); out.push(\"<testcase classname=\\\"test\\\" name=\\\"\" + f + \"\\\"/>\"); }\n"
+  + "  catch (e) {\n"
+  + "    out.push(\"<testcase classname=\\\"test\\\" name=\\\"\" + f + \"\\\"><failure message=\\\"test failed\\\"/></testcase>\");\n"
+  + "    console.error((mode === \"named\" ? \"FAIL \" + f + \"\\n\" : \"\") + e.name + \": \" + e.message + \"\\n\");\n"
+  + "  }\n"
+  + "}\n"
+  + "writeFileSync(junit, \"<testsuites>\" + out.join(\"\") + \"</testsuites>\\n\");\n";
+write("run-files.mjs", FILES_RUNNER);
+// one file that does not load on the code before (it imports what the change adds), one that loads and fails on the bug
+const twoFiles = () => {
+  write("src/cart.js", FIX + "export const count = (lines) => lines.length;\n");
+  write("test/a-load.test.js", "import assert from \"node:assert\";\nimport { count } from \"../src/cart.js\";\nassert.equal(count([1, 2]), 2);\n");
+  write("test/b-assert.test.js", "import assert from \"node:assert\";\nimport { total } from \"../src/cart.js\";\nassert.equal(total([{ price: 2.5, qty: 3 }]), 7.5);\n");
+};
+type WhyCase = Case & { why?: string };
+const caseOf = (vv: V, file: string) => vv.proof?.cases.find(c => c.name.includes(file)) as WhyCase | undefined;
+write(".soz-guard.json", config("require", "node run-files.mjs named {junit} {files}"));
+git("add", "-A"); git("commit", "-q", "-m", "a runner that names the file above its error");
+twoFiles();
+v = verdict();
+const a1 = caseOf(v, "a-load.test.js"), b1 = caseOf(v, "b-assert.test.js");
+check("open: neither file is a proof", v.state === "open" && v.proof?.state === "missing", JSON.stringify(v));
+check("the file the output names above the SyntaxError: its load error is its reason", !!a1?.why?.includes("could not load")
+      && a1.why.includes("does not provide an export named 'count'"), JSON.stringify(a1));
+check("the other file is not given that SyntaxError: whether it tested the behaviour could not be verified",
+      !!b1?.why?.includes("could not be verified") && !b1.why.includes("SyntaxError") && !b1.why.includes("export named"), JSON.stringify(b1));
+check("... and the summary says each file's own reason", !!v.proof?.detail.includes("test/a-load.test.js could not load")
+      && v.proof.detail.includes("test/b-assert.test.js failed before and passes now only as a whole file"), v.proof?.detail);
+reset();
+write(".soz-guard.json", config("require", "node run-files.mjs bare {junit} {files}"));
+git("commit", "-q", "-am", "the same runner, the file not named");
+twoFiles();
+v = verdict();
+const a2 = caseOf(v, "a-load.test.js"), b2 = caseOf(v, "b-assert.test.js");
+check("a SyntaxError in the output that names no file is given to neither: both could not be verified",
+      v.state === "open" && !!a2?.why?.includes("could not be verified") && !!b2?.why?.includes("could not be verified")
+      && !a2.why.includes("SyntaxError") && !b2.why.includes("SyntaxError") && !v.proof!.detail.includes("SyntaxError"), JSON.stringify(v.proof));
+reset();
+write(".soz-guard.json", config("require"));
+git("commit", "-q", "-am", "back to node --test");
+
 console.log("\nWhen the tests cannot give an answer: unverified, never proven");
 write(".soz-guard.json", config("require", "node -e \"process.exit(0)\" {files} {junit}"));
 git("commit", "-q", "-am", "a run that writes no report");
