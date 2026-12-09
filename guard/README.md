@@ -371,7 +371,8 @@ there, but no menu links to it). With the gate, a task can say it, as [SPEC.md](
    the task** and **on the delivery**. An item is proven when its test failed before and passes now. A test
    that passed before too (the behaviour was already there) waits for the person to confirm it once
    (`gate task confirm T1 A1 <commit>`): a test that cannot fail looks the same. A test that cannot run
-   proves nothing.
+   proves nothing, and neither does a case that has the item's name only through the test file's path (the
+   whole file, as `node --test` reports a file that did not load, or a load failure classed by the file).
 4. The push is let in only when every required item is proven, confirmed by the person, or taken out by
    them (`gate task descope T1 A1 "<why>"`). A `soz-guard: ignore` mark makes a gap visible; it never closes
    an item.
