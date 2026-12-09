@@ -111,15 +111,29 @@ export function itemsHash(dir: string, task: Task): string {
 
 const decode = (s: string) => s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 
+/** NAME with the test FILE's path taken out of it: what is left is what the report says about the test itself.
+ * A runner started in another folder reports the path from there, down to the file's name alone (the setting
+ * says e2e/[A1].test.mjs, the report [A1].test.mjs): each tail of the path is taken out, the longest first. */
+const withoutFile = (name: string, file?: string) => {
+  if (!file) return name;
+  const parts = file.replace(/\\/g, "/").replace(/^\.\//, "").split("/");
+  let left = name.replace(/\\/g, "/");
+  for (let i = 0; i < parts.length; i++) left = left.split(parts.slice(i).join("/")).join("");
+  return left;
+};
+
 /** The outcome of the test cases named with TAG in a JUnit XML report: a failure, an error or a skip are told
- * apart; several cases with the tag count as their worst. Null if no case has the tag. */
-export function junitOutcome(xml: string, tag: string): { outcome: Outcome; message: string } | null {
+ * apart; several cases with the tag count as their worst. Null if no case has the tag. With FILE, the item's
+ * test file, the tag is looked for in a case's name and classname with that file's path taken out: a case
+ * that has the tag only through the path (the whole file, as node --test reports a file that did not load, or
+ * a load failure classed by the file) says nothing about the item's behaviour. */
+export function junitOutcome(xml: string, tag: string, file?: string): { outcome: Outcome; message: string } | null {
   let worst: { outcome: Outcome; message: string } | null = null;
   const rank = { pass: 0, fail: 1, error: 2 } as const;
   for (const m of xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)) {
     const name = decode(/\bname="([^"]*)"/.exec(m[1])?.[1] ?? "");
     const cls = decode(/\bclassname="([^"]*)"/.exec(m[1])?.[1] ?? "");
-    if (!name.includes(tag) && !cls.includes(tag)) continue;
+    if (!withoutFile(name, file).includes(tag) && !withoutFile(cls, file).includes(tag)) continue;
     const body = m[2] ?? "";
     const msg = (re: RegExp) => decode(re.exec(body)?.[1] ?? "").trim().slice(0, 300);
     const r: { outcome: Outcome; message: string } = /<failure\b/.test(body) ? { outcome: "fail", message: msg(/<failure\b[^>]*message="([^"]*)"/) || "the test failed" }
@@ -160,8 +174,12 @@ export function runItem(dir: string, item: Item, env: Record<string, string | un
     const tail = `${r.stdout ?? ""}${r.stderr ?? ""}`.replace(/\r/g, "").trim().split("\n").slice(-8).join("\n");
     if (r.error) return { outcome: "error", message: r.error.message };
     if (!existsSync(report)) return { outcome: "error", message: `no JUnit report was written to $SOZ_GUARD_JUNIT (exit ${r.status})${tail ? `: ${tail}` : ""}` };
-    const found = junitOutcome(readFileSync(report, "utf8"), item.test!.name || TAG(item.id));
-    if (!found) return { outcome: "error", message: `no test case named with ${item.test!.name || TAG(item.id)} in the report` };
+    const xml = readFileSync(report, "utf8"), tag = item.test!.name || TAG(item.id);
+    const found = junitOutcome(xml, tag, item.test!.file);
+    if (!found) return { outcome: "error", message: junitOutcome(xml, tag)
+      ? `the report does not show that item ${item.id} was tested: ${tag} is only in the name of the test file (${item.test!.file}), `
+        + `and a case for the whole file says nothing about a test of the item`
+      : `no test case named with ${tag} in the report` };
     return found;
   } finally {
     rmSync(out, { recursive: true, force: true });

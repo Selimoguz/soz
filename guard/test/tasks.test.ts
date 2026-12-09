@@ -8,7 +8,7 @@ import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawnSync } from "node:child_process";
-import { itemsHash, itemContent, readTasks, junitOutcome } from "../src/tasks.ts";
+import { itemsHash, itemContent, readTasks, junitOutcome, evaluateTask, bringTests, type Task } from "../src/tasks.ts";
 
 const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "cli.ts");
 let failed = 0;
@@ -191,6 +191,78 @@ back();
 console.log("\nThe gate's log");
 const l = gate(["log", "--last", "100"]);
 check("task verdicts are in the gate's chained log", l.stdout.includes("T1") && gate(["log", "--verify"]).stdout.includes("intact"), l.stdout);
+
+console.log("\nAn item's test that does not load on the base: only a case the report names for the item counts");
+// Each item's test file imports what the delivery adds, so on the base it does not load; on the delivery it
+// passes. The report then has a case named or classed by the file's path, which can hold the item's name.
+const NODE_RUN = "import { spawnSync } from \"node:child_process\";\n"
+  + "const r = spawnSync(process.execPath, [\"--test\", \"--test-reporter=junit\", \"--test-reporter-destination=\" + process.env.SOZ_GUARD_JUNIT, ...process.argv.slice(2)], { stdio: \"inherit\" });\n"
+  + "process.exit(r.status ?? 1);\n";
+// a runner that, like jest and vitest, reports a file that does not load as one failing case classed by its path
+const OWN_RUN = "import { writeFileSync } from \"node:fs\";\nimport { pathToFileURL } from \"node:url\";\nimport { resolve } from \"node:path\";\n"
+  + "const esc = (s) => String(s).replace(/&/g, \"&amp;\").replace(/</g, \"&lt;\").replace(/\"/g, \"&quot;\");\n"
+  + "const out = [];\n"
+  + "for (const f of process.argv.slice(2)) {\n"
+  + "  let mod;\n"
+  + "  try { mod = await import(pathToFileURL(resolve(f)).href); }\n"
+  + "  catch (e) { out.push(\"<testcase classname=\\\"\" + esc(f) + \"\\\" name=\\\"Test suite failed to run\\\"><failure message=\\\"\" + esc(e.message) + \"\\\"/></testcase>\"); continue; }\n"
+  + "  for (const [name, fn] of Object.entries(mod.tests ?? {})) {\n"
+  + "    try { await fn(); out.push(\"<testcase classname=\\\"\" + esc(f) + \"\\\" name=\\\"\" + esc(name) + \"\\\"/>\"); }\n"
+  + "    catch (e) { out.push(\"<testcase classname=\\\"\" + esc(f) + \"\\\" name=\\\"\" + esc(name) + \"\\\"><failure message=\\\"\" + esc(e.message) + \"\\\"/></testcase>\"); }\n"
+  + "  }\n"
+  + "}\n"
+  + "writeFileSync(process.env.SOZ_GUARD_JUNIT, \"<testsuites>\" + out.join(\"\") + \"</testsuites>\");\n";
+const BASE_CART = "export const total = (lines) => lines.reduce((s, l) => s + l.price, 0);\n";
+const DELIVERY_CART = "export const total = (lines) => lines.reduce((s, l) => s + l.price * l.qty, 0);\nexport const count = (lines) => lines.length;\n";
+const PLAIN = "import assert from \"node:assert\";\nimport { count } from \"../src/cart.mjs\";\nassert.equal(count([1, 2]), 2);\n";
+const put = (dir: string, path: string, text: string) => { mkdirSync(dirname(join(dir, path)), { recursive: true }); writeFileSync(join(dir, path), text); };
+/** The item's state when its test (FILE, run by RUN, named NAME) is the delivery's TEST, on the base and on the delivery. */
+const itemOn = (file: string, name: string, run: string, test: string) => {
+  const root = mkdtempSync(join(tmpdir(), "soz-task-load-"));
+  const deliveryDir = join(root, "delivery"), baseDir = join(root, "base");
+  for (const [dir, cart] of [[deliveryDir, DELIVERY_CART], [baseDir, BASE_CART]]) {
+    put(dir, "src/cart.mjs", cart); put(dir, "run-node.mjs", NODE_RUN); put(dir, "run-own.mjs", OWN_RUN);
+  }
+  put(deliveryDir, file, test);
+  const task: Task = { task: "T9", title: "The cart counts its lines",
+                       items: [{ id: "A1", text: "the cart counts its lines", proof: "check", test: { file, name, run } }] };
+  bringTests(deliveryDir, baseDir, task);
+  const rec = { approval: { itemsHash: itemsHash(deliveryDir, task), base: "base", by: "boss", at: "now" } };
+  const e = evaluateTask(task, rec, "delivery", deliveryDir, baseDir, { ...process.env }, 120);
+  rmSync(root, { recursive: true, force: true });
+  return e.items[0];
+};
+const decided = (what: string, expected: string, it: { state: string; onBase: string | null; onDelivery: string | null; detail: string }) => {
+  console.log(`        ${what}\n          expected ${expected}; decided ${it.state} (base ${it.onBase}, delivery ${it.onDelivery}): ${it.detail}`);
+  return it.state === expected;
+};
+const i1 = itemOn("e2e/cart.test.mjs", "cart.test.mjs", "node run-node.mjs e2e/cart.test.mjs", PLAIN);
+check("the item's test named by its file name (node --test): the whole file failing on the base is no proof",
+      decided("test.name is the file name", "unproven", i1));
+const i2 = itemOn("e2e/[A1].test.mjs", "", "node run-node.mjs \"e2e/[[]A1].test.mjs\"", PLAIN);
+check("[A1] in the test file's path (node --test): the whole file failing on the base is no proof",
+      decided("[A1] in the file path", "unproven", i2));
+const i3 = itemOn("e2e/[A1]-cart.mjs", "", "node run-own.mjs \"e2e/[A1]-cart.mjs\"",
+  "import assert from \"node:assert\";\nimport { count } from \"../src/cart.mjs\";\nexport const tests = { \"counts the lines\": () => assert.equal(count([1, 2]), 2) };\n");
+check("[A1] only in the JUnit classname (the file's path): a load failure classed by it is no proof",
+      decided("the match is in the classname", "unproven", i3));
+const i4 = itemOn("e2e/count.test.mjs", "", "node run-node.mjs e2e/count.test.mjs",
+  "import test from \"node:test\";\nimport assert from \"node:assert\";\nimport * as cart from \"../src/cart.mjs\";\n"
+  + "test(\"[A1] counts the lines\", () => assert.equal(cart.count?.([1, 2]), 2));\n");
+check("a test named [A1] that runs on the base and fails on the wrong result, then passes: proven",
+      decided("[A1] runs on the base and fails on the result", "proven", i4));
+// The setting says e2e/[A1].test.mjs; the runner, started in e2e/, reports the file as "[A1].test.mjs" only.
+const BASENAME_RUN = "cd e2e && node ../run-node.mjs \"[[]A1].test.mjs\"";
+const i5 = itemOn("e2e/[A1].test.mjs", "", BASENAME_RUN, PLAIN);
+check("the report names only the file's base name, [A1].test.mjs: the whole file failing on the base is no proof",
+      decided("only the base name [A1].test.mjs in the report", "unproven", i5));
+check("... and the decision says the report does not show this item was tested",
+      i5.detail.includes("the report does not show that item A1 was tested"), i5.detail);
+const i6 = itemOn("e2e/[A1].test.mjs", "", BASENAME_RUN,
+  "import test from \"node:test\";\nimport assert from \"node:assert\";\nimport * as cart from \"../src/cart.mjs\";\n"
+  + "test(\"[A1] counts the lines\", () => assert.equal(cart.count?.([1, 2]), 2));\n");
+check("the same file and runner, with a test named [A1] that runs on the base and fails on the result: still proven",
+      decided("a test named [A1] in [A1].test.mjs, reported by base name", "proven", i6));
 
 rmSync(top, { recursive: true, force: true });
 console.log(`\n${failed ? `${failed} FAILED` : "All soz-guard task tests passed"}`);
