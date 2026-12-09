@@ -152,8 +152,13 @@ both itself:
   touched.
 - **What counts.** The same test case, by name, failing before and passing now. A case that passed
   before too, or that was not there before (its file could not load on the old code, as when it imports
-  a function the change adds), shows nothing. For new behaviour, write the test so that it fails rather
-  than not loading.
+  a function the change adds), shows nothing. Nor does a whole file reported as one case: `node --test`
+  reports a file with no `test()` cases in it, or one that did not load, as a single case named by its
+  path, with only "test failed" in it, so whether it tested a behaviour cannot be verified. When the report
+  shows why that file did not load (a `SyntaxError`, a missing export or module), or the run's output
+  shows it next to that file's name, soz-guard says so as the reason; an error in the output that cannot
+  be matched with one file is given to none. For new behaviour, write named test cases that load on the old code
+  and fail there rather than not loading.
 - **No change in behaviour.** Moving or renaming code has no such test. The agent says so:
   `soz-guard proof --none "<why the behaviour is the same>"`. That holds for the working tree exactly as
   it is then; any edit after voids it. When the agent stops, soz-guard tells the person why no test shows
