@@ -36,7 +36,7 @@ import { gate } from "./gate.ts";
 import { declareNoBehaviourChange, proofReport } from "./proof.ts";
 import { measure, worktree, inventoryReport } from "./debt.ts";
 import { manifestOf, digestOf } from "./package.ts";
-import { episodes, summarize, outcomesText, type LogEntry } from "./outcomes.ts";
+import { episodes, summarize, outcomesText, unverified, type LogEntry } from "./outcomes.ts";
 import { diagnose, diagnoseServer, doctorText, serverText, sessionLine, sessionContext, language } from "./doctor.ts";
 
 const self = fileURLToPath(import.meta.url);
@@ -369,10 +369,15 @@ function logCommand(args: string[]): number {
   const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(l => l.trim()) : [];
   if (args.includes("--outcomes")) {
     const entries: LogEntry[] = lines.flatMap(l => { try { return [JSON.parse(l) as LogEntry]; } catch { return []; } });
-    const { episodes: eps, notStopped } = episodes(entries);
-    const summary = summarize(eps, notStopped);
-    process.stdout.write(args.includes("--json") ? JSON.stringify({ summary, episodes: eps }, null, 2) + "\n" : outcomesText(eps, summary));
-    if (!v.ok) process.stdout.write(`\nThe log is broken at entry ${v.brokenAt}: ${v.why}; what it says may have been changed.\n`);
+    const read = episodes(entries);
+    // a log whose chain does not hold cannot be verified: nothing in it is counted as fixed. (The chain shows a line
+    // changed or removed before the last one; it cannot show a changed or removed last line: see README.)
+    const eps = v.ok ? read.episodes : unverified(read.episodes, `at entry ${v.brokenAt}: ${v.why}`);
+    const summary = summarize(eps, read.notStopped);
+    const log = v.ok ? { intact: true, entries: v.lines } : { intact: false, entries: v.lines, brokenAt: v.brokenAt, why: v.why };
+    // stdout is the report alone (one JSON document with --json); what is wrong with the log is said on stderr
+    process.stdout.write(args.includes("--json") ? JSON.stringify({ log, summary, episodes: eps }, null, 2) + "\n" : outcomesText(eps, summary));
+    if (!v.ok) process.stderr.write(`The log is broken at entry ${v.brokenAt}: ${v.why}; what it says may have been changed, so nothing in it is counted as fixed.\n`);
     return 0;
   }
   for (const l of lines.slice(-Number(flag(args, "--last") ?? 20))) {

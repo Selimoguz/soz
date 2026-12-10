@@ -203,5 +203,46 @@ check("an old entry's version is unknown, not guessed", rr?.episodes[0]?.guardVe
       && rr?.summary.byVersion.unknown?.fixed === 1, JSON.stringify(rr));
 check("... and the old log's chain still holds", r.run(["log", "--verify"]).status === 0);
 
+console.log("\nA broken log: one JSON document that says so, the diagnosis on stderr, and nothing counted as fixed");
+type Checked = Report & { log?: { intact: boolean; entries: number; brokenAt?: number; why?: string } };
+const parsed = (s: string) => { try { return JSON.parse(s) as Checked; } catch { return null; } };
+const w = project("broken-log");
+w.write("src/x.ts", "export const x = 1;\n");
+w.git("add", "-A"); w.git("commit", "-q", "-m", "base");
+const brokenEntries = [
+  // Y is let stop unfinished; X, after it, is fixed
+  { ...v, event: "verdict", source: "hook", session: "Y", state: "open", change: "y1" },
+  { ...v, event: "hook", session: "Y", decision: "stopped the agent (1 of 1)", state: "open", change: "y1" },
+  { ...v, event: "hook", session: "Y", decision: "let the agent stop unfinished, after the last check", state: "open", change: "y1" },
+  { ...v, event: "verdict", source: "hook", session: "X", state: "open", change: "x1" },
+  { ...v, event: "hook", session: "X", decision: "stopped the agent (1 of 3)", state: "open", change: "x1" },
+  { ...v, event: "verdict", source: "hook", session: "X", state: "verified", change: "x2", deferred: [] },
+  { ...v, event: "hook", session: "X", decision: "finished", state: "verified", change: "x2" },
+];
+chained(w.repo, brokenEntries);
+const intact = w.run(["log", "--outcomes", "--json"]);
+const ij = parsed(intact.stdout);
+check("an intact log: the JSON says the chain holds", ij?.log?.intact === true && ij.log.entries === brokenEntries.length, intact.stdout.slice(-300));
+check("... nothing on stderr, and X is fixed", intact.stderr === "" && ij?.episodes.find(e => e.session === "X")?.outcome === "fixed", intact.stderr);
+const logPath = join(w.repo, ".soz-guard", "log.jsonl");
+const good = readFileSync(logPath, "utf8").split("\n").filter(l => l.trim());
+const tampered = (lines: string[], what: string) => {
+  writeFileSync(logPath, lines.join("\n") + "\n");
+  const j = w.run(["log", "--outcomes", "--json"]);
+  const doc = parsed(j.stdout);
+  check(`${what}: stdout is one valid JSON document`, doc !== null, j.stdout.slice(-300));
+  check(`${what}: the JSON says the chain is broken, and where`, doc?.log?.intact === false && typeof doc.log.brokenAt === "number" && !!doc.log.why, JSON.stringify(doc?.log));
+  check(`${what}: the diagnosis is on stderr, not stdout`, j.stderr.includes("The log is broken at entry") && !j.stdout.includes("The log is broken"), j.stderr);
+  check(`${what}: nothing is counted as fixed from a log that cannot be verified`,
+        doc?.summary.byOutcome.fixed === 0 && !doc.episodes.some(e => e.outcome === "fixed") && doc.summary.firstFix.fixed === 0, JSON.stringify(doc?.episodes));
+  const text = w.run(["log", "--outcomes"]);
+  check(`${what}: in words too, fixed 0 and the diagnosis on stderr`, text.stdout.includes("fixed 0 ·") && text.stderr.includes("The log is broken at entry")
+        && !text.stdout.includes("The log is broken"), text.stdout + text.stderr);
+};
+// Y's "let stop unfinished" turned into "finished": the next line's link no longer matches
+tampered(good.map((l, i) => i === 2 ? l.replace("let the agent stop unfinished, after the last check", "finished") : l), "a decision edited");
+tampered(good.filter((_, i) => i !== 2), "a decision removed");
+writeFileSync(logPath, good.join("\n") + "\n");
+
 console.log(failed ? `\n${failed} check(s) failed\n` : "\nall checks passed\n");
 process.exit(failed ? 1 : 0);

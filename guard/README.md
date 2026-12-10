@@ -466,7 +466,9 @@ much as the tests do. A change to them is a criteria change (`guard`) that a per
 `settings.local.json` is usually ignored by git, so within a session these are compared with what the
 files held when the session started, not with the diff. Every verdict, every decision of the hook and
 every acceptance is appended to `.soz-guard/log.jsonl`, each line chained to the one before by its
-SHA-256; `soz-guard log --verify` shows where the chain breaks if a line was removed or edited.
+SHA-256; `soz-guard log --verify` shows where the chain breaks if a line was removed or edited. The chain
+cannot show a change to its **last** line, or the last lines removed: no later line links to them. Keep a
+copy of the last line's hash outside the folder if that matters to you; soz-guard does not do this yet.
 
 Each entry says which soz-guard wrote it (`guardVersion`), which build of that version (`guardBuild`:
 `git:<commit>`, with `-dirty` when soz-guard's files had uncommitted changes, so that a development build
@@ -489,6 +491,10 @@ only that the checks held, not that the work is right. It counts how many were f
 the median number of stops and time, and each by soz-guard's version and build; an episode belongs to one
 session, so a stop is closed only by that session's own next decision, never by another's; each stop also records a fingerprint
 of the message the agent was given (`told`), so that two wordings can be compared by what followed.
+With `--json` the output is one JSON document, `{ log, summary, episodes }`, where `log` says whether the
+chain holds (`intact`, `entries`, and `brokenAt` and `why` when it does not). From a log whose chain is
+broken nothing is counted as fixed: what would have been is `unknown`, and says why; the diagnosis goes to
+stderr, so stdout stays the report alone. A changed last line is not caught (see above).
 
 What this does not cover, plainly: on one machine an agent can do whatever its user can. It can edit
 soz-guard's own source, your user-level `~/.claude/settings.json`, or the log and its chain from the

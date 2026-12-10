@@ -115,6 +115,15 @@ export function episodes(entries: LogEntry[]): { episodes: Episode[]; notStopped
   return { episodes: done, notStopped };
 }
 
+/** The episodes of a log whose chain does not hold (WHY: where and how it breaks). A changed or removed line can
+ * turn a stop into a fix, so none of them is counted as fixed: what would be is unknown, and says why. The other
+ * outcomes stay as the log reads, each marked as read from a broken log. */
+export function unverified(eps: Episode[], why: string): Episode[] {
+  return eps.map(e => e.outcome === "fixed"
+    ? { ...e, outcome: "unknown" as Outcome, why: `the log's chain is broken (${why}): not counted as fixed (${e.why})` }
+    : { ...e, why: `${e.why}; read from a log whose chain is broken (${why})` });
+}
+
 /** The version as counted: with its build, when the log names one. */
 export const versionKey = (e: Pick<Episode, "guardVersion" | "guardBuild">) =>
   e.guardBuild === "unknown" ? e.guardVersion : `${e.guardVersion} ${e.guardBuild}`;
