@@ -20,13 +20,15 @@ export const OUTCOMES: Outcome[] = ["fixed", "not-fixed", "handed-to-person", "u
 export type LogEntry = {
   seq?: number; at?: string; event?: string; session?: string | null; source?: string; decision?: string;
   state?: string; criteriaAccepted?: string | null; deferred?: unknown[]; proof?: { state?: string };
-  guardVersion?: string; told?: string;
+  guardVersion?: string; guardBuild?: string; told?: string;
 };
 
 export type Episode = {
   session: string | null;
   /** soz-guard's version when it first stopped the agent; "unknown" for entries written before versions were logged. */
   guardVersion: string;
+  /** Which build of that version ("git:<commit>", see verdict.ts); "unknown" when the log does not say. */
+  guardBuild: string;
   /** The messages the agent was stopped with (a fingerprint of each text, when logged), to compare wordings. */
   told: string[];
   stops: number;
@@ -47,6 +49,8 @@ export type OutcomeSummary = {
   firstFix: { fixed: number; of: number };
   medianStops: number | null;
   medianSeconds: number | null;
+  /** By soz-guard's version, and its build when the log names one: a development build and the release that
+   * shares its version are counted apart. */
   byVersion: Record<string, Record<Outcome, number>>;
 };
 
@@ -93,7 +97,7 @@ export function episodes(entries: LogEntry[]): { episodes: Episode[]; notStopped
     if (e.event !== "hook" || typeof e.decision !== "string") continue;
     const ep = open.get(k);
     if (e.decision.startsWith(STOPPED)) {
-      const now = ep ?? { session: e.session ?? null, guardVersion: e.guardVersion ?? "unknown", told: [], stops: 0,
+      const now = ep ?? { session: e.session ?? null, guardVersion: e.guardVersion ?? "unknown", guardBuild: e.guardBuild ?? "unknown", told: [], stops: 0,
                           outcome: "unknown" as Outcome, why: "", started: e.at ?? "", ended: null, seconds: null };
       now.stops++;
       if (e.told) now.told.push(e.told);
@@ -111,12 +115,16 @@ export function episodes(entries: LogEntry[]): { episodes: Episode[]; notStopped
   return { episodes: done, notStopped };
 }
 
+/** The version as counted: with its build, when the log names one. */
+export const versionKey = (e: Pick<Episode, "guardVersion" | "guardBuild">) =>
+  e.guardBuild === "unknown" ? e.guardVersion : `${e.guardVersion} ${e.guardBuild}`;
+
 export function summarize(eps: Episode[], notStopped: number): OutcomeSummary {
   const byOutcome = zero();
   const byVersion: Record<string, Record<Outcome, number>> = {};
   for (const e of eps) {
     byOutcome[e.outcome]++;
-    (byVersion[e.guardVersion] ??= zero())[e.outcome]++;
+    (byVersion[versionKey(e)] ??= zero())[e.outcome]++;
   }
   const known = eps.filter(e => e.outcome !== "unknown");
   return {
@@ -146,6 +154,6 @@ export function outcomesText(eps: Episode[], s: OutcomeSummary): string {
   out.push(`"Fixed" means soz-guard's own checks held afterwards, not that the work is right; loosening the tests or a`);
   out.push(`person's exemption never counts as fixed.`, "");
   for (const e of eps)
-    out.push(`  ${e.started}  ${(e.session ?? "(no session)").slice(0, 24).padEnd(24)}  ${e.outcome.padEnd(16)}  ${e.stops} stop(s)${e.seconds !== null ? `, ${e.seconds} s` : ""}  soz-guard ${e.guardVersion}: ${e.why}`);
+    out.push(`  ${e.started}  ${(e.session ?? "(no session)").slice(0, 24).padEnd(24)}  ${e.outcome.padEnd(16)}  ${e.stops} stop(s)${e.seconds !== null ? `, ${e.seconds} s` : ""}  soz-guard ${versionKey(e)}: ${e.why}`);
   return out.join("\n") + "\n";
 }

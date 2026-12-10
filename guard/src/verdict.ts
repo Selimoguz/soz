@@ -155,8 +155,30 @@ export const GUARD_VERSION: string = (() => {
   try { return (JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8")) as { version?: string }).version ?? "unknown"; }
   catch { return "unknown"; }
 })();
+let build: string | undefined;
+/** Which build of this version wrote an entry, since a development build and a release can share a version:
+ * "git:<commit>", with "-dirty" when soz-guard's files had uncommitted changes. A built package reads it from the
+ * build.json that npm run build writes beside it; run from the TypeScript sources, it asks git; otherwise (a
+ * package built without it, such as 0.7.1) it is "unknown". Never git where the package is installed: that is
+ * the user's repository, not soz-guard's. */
+export function guardBuild(): string {
+  if (build !== undefined) return build;
+  const self = fileURLToPath(import.meta.url);
+  const here = dirname(self);
+  const file = join(here, "build.json");
+  const id = (commit: string | null | undefined, dirty: unknown) => commit ? `git:${commit.slice(0, 12)}${dirty ? "-dirty" : ""}` : "unknown";
+  if (existsSync(file)) {
+    try { const b = JSON.parse(readFileSync(file, "utf8")) as { commit?: string | null; dirty?: boolean }; return build = id(b.commit, b.dirty); }
+    catch { return build = "unknown"; }
+  }
+  if (!self.endsWith(".ts")) return build = "unknown";
+  const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: here, encoding: "utf8" });
+  if (head.status !== 0) return build = "unknown";
+  const dirty = spawnSync("git", ["status", "--porcelain", "--", ".."], { cwd: here, encoding: "utf8" }).stdout.trim() !== "";
+  return build = id(head.stdout.trim(), dirty);
+}
 /** The shape of a log entry. 1: entries without it, written by soz-guard 0.7.1 and earlier; their version is unknown.
- * 2: every entry has guardVersion; a verdict has its base and head resolved, and each check's command. */
+ * 2: every entry has guardVersion and guardBuild; a verdict has its base and head resolved, and each check's command. */
 export const LOG_SCHEMA = 2;
 
 /** Appends ENTRY to .soz-guard/log.jsonl with its sequence number and the SHA-256 of the line before,
@@ -169,7 +191,7 @@ export function appendLog(root: string, entry: Record<string, unknown>) {
   let seq = 1;
   try { if (prevLine) seq = (JSON.parse(prevLine) as { seq: number }).seq + 1; } catch { seq = lines.length + 1; }
   appendFileSync(path, JSON.stringify({ seq, prev: prevLine ? sha256(prevLine) : ZERO, at: new Date().toISOString(),
-                                       schemaVersion: LOG_SCHEMA, guardVersion: GUARD_VERSION, ...entry }) + "\n", "utf8");
+                                       schemaVersion: LOG_SCHEMA, guardVersion: GUARD_VERSION, guardBuild: guardBuild(), ...entry }) + "\n", "utf8");
 }
 
 /** Checks the log's chain: { ok, lines } or the first line where it breaks. */

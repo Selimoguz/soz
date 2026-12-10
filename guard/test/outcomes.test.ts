@@ -14,15 +14,19 @@ import { criteriaFingerprint } from "../src/verdict.ts";
 const here = dirname(fileURLToPath(import.meta.url));
 const cli = join(here, "..", "src", "cli.ts");
 const version = (JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8")) as { version: string }).version;
+// run from the sources, the build is the commit soz-guard's checkout is on, "-dirty" with uncommitted changes to it
+const inGuard = (...args: string[]) => execFileSync("git", args, { cwd: join(here, ".."), encoding: "utf8" }).trim();
+const build = `git:${inGuard("rev-parse", "HEAD").slice(0, 12)}${inGuard("status", "--porcelain", "--", ".") ? "-dirty" : ""}`;
+const versionKey = `${version} ${build}`;
 let failed = 0;
 const check = (what: string, ok: boolean, detail = "") => {
   console.log(`  ${ok ? "ok  " : "FAIL"}  ${what}${ok || !detail ? "" : "\n          " + detail}`);
   if (!ok) failed++;
 };
 
-type Entry = { seq: number; event: string; session?: string | null; decision?: string; source?: string; guardVersion?: string; schemaVersion?: number;
+type Entry = { seq: number; event: string; session?: string | null; decision?: string; source?: string; guardVersion?: string; guardBuild?: string; schemaVersion?: number;
                base?: string; baseRef?: string; head?: string | null; worktreeOf?: string; told?: string; checks?: { name: string; run?: string; exitCode?: number | null }[] };
-type Episode = { session: string | null; guardVersion: string; told: string[]; stops: number; outcome: string; why: string; seconds: number | null };
+type Episode = { session: string | null; guardVersion: string; guardBuild: string; told: string[]; stops: number; outcome: string; why: string; seconds: number | null };
 type Report = { summary: { episodes: number; notStopped: number; byOutcome: Record<string, number>; firstFix: { fixed: number; of: number };
                            medianStops: number | null; byVersion: Record<string, Record<string, number>> }; episodes: Episode[] };
 
@@ -59,6 +63,8 @@ const verdict = entries.find(e => e.event === "verdict" && e.session === s1);
 const hookEntry = entries.find(e => e.event === "hook" && e.session === s1);
 check("each entry has soz-guard's version and the log's schema", entries.length > 0 && entries.every(e => e.guardVersion === version && e.schemaVersion === 2),
       JSON.stringify(entries.map(e => [e.event, e.guardVersion, e.schemaVersion])));
+check("... and which build of that version: the commit soz-guard is run from, so a development build and a release differ",
+      entries.every(e => e.guardBuild === build), JSON.stringify(entries.map(e => e.guardBuild)) + ` expected ${build}`);
 check("the verdict's base is the commit it was, not the name HEAD", verdict?.base === p.git("rev-parse", "HEAD") && verdict?.baseRef === "HEAD", JSON.stringify(verdict));
 check("... and, judging the working tree, the commit that tree was on", verdict?.head === null && verdict?.worktreeOf === p.git("rev-parse", "HEAD"), JSON.stringify(verdict));
 check("the stop says which message the agent was given, as a fingerprint", /^[0-9a-f]{16}$/.test(hookEntry?.told ?? ""), JSON.stringify(hookEntry));
@@ -110,7 +116,8 @@ check("the same message twice is one fingerprint twice", of(s3)?.told.length ===
 check("the summary counts each outcome, and fixed after the first stop of those known",
       JSON.stringify(report?.summary.byOutcome) === JSON.stringify({ fixed: 1, "not-fixed": 1, "handed-to-person": 1, unknown: 1 })
       && report?.summary.firstFix.fixed === 1 && report?.summary.firstFix.of === 3 && report?.summary.medianStops === 1, JSON.stringify(report?.summary));
-check("... by soz-guard's version", report?.summary.byVersion[version]?.fixed === 1, JSON.stringify(report?.summary.byVersion));
+check("... by soz-guard's version and build", report?.summary.byVersion[versionKey]?.fixed === 1 && of(s1)?.guardBuild === build,
+      JSON.stringify(report?.summary.byVersion));
 const words = p.run(["log", "--outcomes"]).stdout;
 check("in words, it says that fixed is not proof the work is right", words.includes("fixed 1 · not fixed 1 · handed to a person 1 · unknown 1")
       && words.includes("not that the work is right"), words);
@@ -134,11 +141,53 @@ const qr = q.outcomes();
 const a6 = qr?.episodes.find(e => e.session === s6);
 check("handed to a person, with the person's reason", a6?.outcome === "handed-to-person" && a6.why.includes("the second case moved"), JSON.stringify(qr));
 
+console.log("\nTwo sessions in one log: each stop is closed only by its own session");
+const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+/** A log as the hook writes it, chained, from ENTRIES in the order they happened. */
+const chained = (repo: string, entries: object[]) => {
+  const lines: string[] = [];
+  entries.forEach((e, i) => lines.push(JSON.stringify({ seq: i + 1, prev: i ? sha(lines[i - 1]) : "0".repeat(64),
+                                                         at: `2026-12-10T10:00:${String(i).padStart(2, "0")}.000Z`, ...e })));
+  mkdirSync(join(repo, ".soz-guard"), { recursive: true });
+  writeFileSync(join(repo, ".soz-guard", "log.jsonl"), lines.join("\n") + "\n");
+};
+const v = { schemaVersion: 2, guardVersion: version, guardBuild: build };
+const t = project("interleaved");
+t.write("src/x.ts", "export const x = 1;\n");
+t.git("add", "-A"); t.git("commit", "-q", "-m", "base");
+chained(t.repo, [
+  // A is stopped; B is stopped too, in the same folder
+  { ...v, event: "verdict", source: "hook", session: "A", state: "open", change: "a1" },
+  { ...v, event: "hook", session: "A", decision: "stopped the agent (1 of 3)", state: "open", change: "a1", told: "aaaaaaaaaaaaaaaa" },
+  { ...v, event: "verdict", source: "hook", session: "B", state: "open", change: "b1" },
+  { ...v, event: "hook", session: "B", decision: "stopped the agent (1 of 3)", state: "open", change: "b1", told: "bbbbbbbbbbbbbbbb" },
+  // C finishes clean without ever being stopped, between A's stop and A's end
+  { ...v, event: "verdict", source: "hook", session: "C", state: "verified", change: "c1", deferred: [] },
+  { ...v, event: "hook", session: "C", decision: "finished", state: "verified", change: "c1" },
+  // B's verdict leaves a line on the agent's word; A's own verdict is clean; their decisions follow in the other order
+  { ...v, event: "verdict", source: "hook", session: "B", state: "verified", change: "b2", deferred: ["src/b.ts:2 no such call yet"] },
+  { ...v, event: "verdict", source: "hook", session: "A", state: "open", change: "a2" },
+  { ...v, event: "hook", session: "A", decision: "stopped the agent (2 of 3)", state: "open", change: "a2", told: "aaaaaaaaaaaaaaaa" },
+  { ...v, event: "hook", session: "B", decision: "finished, 1 line(s) left as they are on the agent's word", state: "verified", change: "b2" },
+  // D is stopped and then let stop unfinished, while A is still open
+  { ...v, event: "verdict", source: "hook", session: "D", state: "open", change: "d1" },
+  { ...v, event: "hook", session: "D", decision: "stopped the agent (1 of 1)", state: "open", change: "d1" },
+  { ...v, event: "hook", session: "D", decision: "let the agent stop unfinished, after the last check", state: "open", change: "d1" },
+]);
+const it = t.outcomes();
+const by = (s: string) => it?.episodes.find(e => e.session === s);
+check("another session finishing clean does not close A's stop as fixed", by("A")?.outcome === "unknown" && by("A")?.stops === 2, JSON.stringify(by("A")));
+check("B ends by its own verdict (a line on the agent's word), not by A's clean one", by("B")?.outcome === "handed-to-person" && by("B")?.stops === 1, JSON.stringify(by("B")));
+check("C, never stopped, is no episode and no one's fix", !by("C") && it?.summary.notStopped === 1, JSON.stringify(it?.summary));
+check("D, let stop unfinished, is not fixed", by("D")?.outcome === "not-fixed", JSON.stringify(by("D")));
+check("each episode keeps only its own session's messages", JSON.stringify(by("A")?.told) === JSON.stringify(["aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa"])
+      && JSON.stringify(by("B")?.told) === JSON.stringify(["bbbbbbbbbbbbbbbb"]), JSON.stringify(it?.episodes.map(e => [e.session, e.told])));
+check("nothing in the interleaved log counts as fixed", it?.summary.byOutcome.fixed === 0, JSON.stringify(it?.summary.byOutcome));
+
 console.log("\nEntries written before versions were logged");
 const r = project("old-log");
 r.write("src/x.ts", "export const x = 1;\n");
 r.git("add", "-A"); r.git("commit", "-q", "-m", "base");
-const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
 const old = [
   { event: "verdict", source: "hook", session: "old", state: "open", change: "c1" },
   { event: "hook", session: "old", decision: "stopped the agent (1 of 3)", state: "open", change: "c1" },

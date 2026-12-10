@@ -468,8 +468,12 @@ files held when the session started, not with the diff. Every verdict, every dec
 every acceptance is appended to `.soz-guard/log.jsonl`, each line chained to the one before by its
 SHA-256; `soz-guard log --verify` shows where the chain breaks if a line was removed or edited.
 
-Each entry says which soz-guard wrote it (`guardVersion`) and the shape it has (`schemaVersion`); entries
-written by 0.7.1 and earlier have neither, and their version is read as unknown, never guessed. A verdict
+Each entry says which soz-guard wrote it (`guardVersion`), which build of that version (`guardBuild`:
+`git:<commit>`, with `-dirty` when soz-guard's files had uncommitted changes, so that a development build
+and the release sharing its version are told apart) and the shape it has (`schemaVersion`). A package
+reads its build from the `dist/build.json` that `npm run build` writes; run from the sources, from git;
+never from the repository it is installed in. Entries written by 0.7.1 and earlier have none of these, and
+their version is read as unknown, never guessed. A verdict
 records what it judged, so that the same change can be judged again by another version: the base and head
 as git objects rather than names that move (`base`, with `baseRef` when it was given as `HEAD`; without a
 head, `worktreeOf`, the commit the working tree was on, since an uncommitted tree itself is not kept; a
@@ -482,7 +486,8 @@ unfinished after the last check), `handed-to-person` (lines left on the agent's 
 that the behaviour is the same, or criteria a person accepted or has to accept), or `unknown` (no later
 decision in the log). Loosening the tests or a person's exemption never counts as fixed, and "fixed" says
 only that the checks held, not that the work is right. It counts how many were fixed after the first stop,
-the median number of stops and time, and each by soz-guard's version; each stop also records a fingerprint
+the median number of stops and time, and each by soz-guard's version and build; an episode belongs to one
+session, so a stop is closed only by that session's own next decision, never by another's; each stop also records a fingerprint
 of the message the agent was given (`told`), so that two wordings can be compared by what followed.
 
 What this does not cover, plainly: on one machine an agent can do whatever its user can. It can edit
