@@ -14,7 +14,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync } from "node:fs";
-import { join, basename } from "node:path";
+import { join, basename, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { type Check, type Config, type Finding, type Deferred, type Range, CONFIG_FILE, OWN_DIR, configAt, parseConfig, readDiff, repoRoot, scanMarked,
          gitShow, gitIgnored, gitTracked } from "./scan.ts";
@@ -148,6 +149,38 @@ export type EvaluateOptions = {
 const LOG = "log.jsonl";
 const ZERO = "0".repeat(64);
 
+/** The version of this soz-guard, from its own package.json (src/ and dist/ sit beside it), so that every log
+ * entry says which soz-guard wrote it; "unknown" only if that file cannot be read. */
+export const GUARD_VERSION: string = (() => {
+  try { return (JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8")) as { version?: string }).version ?? "unknown"; }
+  catch { return "unknown"; }
+})();
+let build: string | undefined;
+/** Which build of this version wrote an entry, since a development build and a release can share a version:
+ * "git:<commit>", with "-dirty" when soz-guard's files had uncommitted changes. A built package reads it from the
+ * build.json that npm run build writes beside it; run from the TypeScript sources, it asks git; otherwise (a
+ * package built without it, such as 0.7.1) it is "unknown". Never git where the package is installed: that is
+ * the user's repository, not soz-guard's. */
+export function guardBuild(): string {
+  if (build !== undefined) return build;
+  const self = fileURLToPath(import.meta.url);
+  const here = dirname(self);
+  const file = join(here, "build.json");
+  const id = (commit: string | null | undefined, dirty: unknown) => commit ? `git:${commit.slice(0, 12)}${dirty ? "-dirty" : ""}` : "unknown";
+  if (existsSync(file)) {
+    try { const b = JSON.parse(readFileSync(file, "utf8")) as { commit?: string | null; dirty?: boolean }; return build = id(b.commit, b.dirty); }
+    catch { return build = "unknown"; }
+  }
+  if (!self.endsWith(".ts")) return build = "unknown";
+  const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: here, encoding: "utf8" });
+  if (head.status !== 0) return build = "unknown";
+  const dirty = spawnSync("git", ["status", "--porcelain", "--", ".."], { cwd: here, encoding: "utf8" }).stdout.trim() !== "";
+  return build = id(head.stdout.trim(), dirty);
+}
+/** The shape of a log entry. 1: entries without it, written by soz-guard 0.7.1 and earlier; their version is unknown.
+ * 2: every entry has guardVersion and guardBuild; a verdict has its base and head resolved, and each check's command. */
+export const LOG_SCHEMA = 2;
+
 /** Appends ENTRY to .soz-guard/log.jsonl with its sequence number and the SHA-256 of the line before,
  * so that a line removed or edited afterwards breaks the chain (soz-guard log --verify). */
 export function appendLog(root: string, entry: Record<string, unknown>) {
@@ -157,7 +190,8 @@ export function appendLog(root: string, entry: Record<string, unknown>) {
   const prevLine = lines[lines.length - 1];
   let seq = 1;
   try { if (prevLine) seq = (JSON.parse(prevLine) as { seq: number }).seq + 1; } catch { seq = lines.length + 1; }
-  appendFileSync(path, JSON.stringify({ seq, prev: prevLine ? sha256(prevLine) : ZERO, at: new Date().toISOString(), ...entry }) + "\n", "utf8");
+  appendFileSync(path, JSON.stringify({ seq, prev: prevLine ? sha256(prevLine) : ZERO, at: new Date().toISOString(),
+                                       schemaVersion: LOG_SCHEMA, guardVersion: GUARD_VERSION, guardBuild: guardBuild(), ...entry }) + "\n", "utf8");
 }
 
 /** Checks the log's chain: { ok, lines } or the first line where it breaks. */
@@ -266,18 +300,29 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
                             ...(foreign ? { foreign } : {}), ...(proof ? { proof } : {}), ...(debt ? { debt } : {}) };
   if (o.record !== false) {
     writeOwn(root, "last.json", verdict);
+    const base = resolved(root, range.base);
     appendLog(root, {
       event: "verdict", source: o.source ?? "check", session: o.session ?? null, state, change, config: configHash,
-      base: range.base, findings: findings.map(f => `${f.file}:${f.line} ${f.rule}`),
+      // what was judged, so the same change can be judged again: the base and head as objects, not names
+      // ("HEAD" moves); without a head, the working tree as it was, which only its HEAD commit can point to
+      base, ...(base !== range.base ? { baseRef: range.base } : {}),
+      head: range.head ? resolved(root, range.head) : null, ...(range.head ? {} : { worktreeOf: resolved(root, "HEAD") }),
+      findings: findings.map(f => `${f.file}:${f.line} ${f.rule}`),
       criteria: criteria.map(c => `${c.file} ${c.kind}`), criteriaAccepted,
       deferred: deferred.map(d => `${d.file}:${d.line} ${d.reason.slice(0, 100)}`), ...(foreign ? { foreign: foreign.length } : {}),
-      checks: checks.map(c => ({ name: c.name, status: c.status, seconds: c.seconds, reused: !!c.reused })),
+      checks: checks.map(c => ({ name: c.name, run: c.run, status: c.status, exitCode: c.exitCode, seconds: c.seconds, reused: !!c.reused })),
       ...(proof ? { proof: { state: proof.state, cases: proof.cases.filter(c => c.before === "fail" && c.now === "pass").map(c => c.name),
                              ...(proof.declared ? { declared: proof.declared.slice(0, 200) } : {}) } } : {}),
       ...(debt ? { debt: debt.map(g => `${g.file} ${g.measure} ${g.before}->${g.now}`) } : {}),
     });
   }
   return { root, config, verdict };
+}
+
+/** REV as the object it names now; REV itself when git cannot resolve it (an empty repository's HEAD). */
+function resolved(root: string, rev: string): string {
+  const r = spawnSync("git", ["rev-parse", "--verify", "--quiet", `${rev}^{object}`], { cwd: root, encoding: "utf8" });
+  return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : rev;
 }
 
 /** What the agent left as it is, on its own word, for the person: never only in the agent's final message. */
