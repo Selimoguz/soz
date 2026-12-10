@@ -11,6 +11,7 @@
 //   soz-guard replay COMMIT|FROM..TO   past commits, judged as soz-guard would have (for a pilot)
 //   soz-guard accept "<why>"           a person accepts changes to the tests or rules (in a terminal)
 //   soz-guard log [--verify]           the chained log of verdicts and acceptances
+//   soz-guard log --outcomes [--json]  what happened after soz-guard stopped the agent: fixed, not, or handed on
 //   soz-guard scan [--json] [--base REF]   only the static scan, as in 0.1
 //   soz-guard pre-commit [--checks]    a git pre-commit hook: the verdict on what is being committed
 //   soz-guard track                    PreToolUse/PostToolUse: the files this session touched (init --sessions)
@@ -35,6 +36,7 @@ import { gate } from "./gate.ts";
 import { declareNoBehaviourChange, proofReport } from "./proof.ts";
 import { measure, worktree, inventoryReport } from "./debt.ts";
 import { manifestOf, digestOf } from "./package.ts";
+import { episodes, summarize, outcomesText, type LogEntry } from "./outcomes.ts";
 import { diagnose, diagnoseServer, doctorText, serverText, sessionLine, sessionContext, language } from "./doctor.ts";
 
 const self = fileURLToPath(import.meta.url);
@@ -165,7 +167,9 @@ function hook(): number {
   const stateFile = join(tmpdir(), `soz-guard-${key}.json`);
   let state: { blocks: number; told?: string } = { blocks: 0 };
   try { if (existsSync(stateFile)) state = JSON.parse(readFileSync(stateFile, "utf8")); } catch { state = { blocks: 0 }; }
-  const log = (decision: string) => appendLog(root, { event: "hook", session: input.session_id ?? null, decision, state: verdict.state, change: verdict.change });
+  // TOLD: a fingerprint of the message the agent or person was given, so that wordings can be compared by what followed
+  const log = (decision: string, told?: string) => appendLog(root, { event: "hook", session: input.session_id ?? null, decision, state: verdict.state, change: verdict.change,
+                                                                    ...(told ? { told: createHash("sha256").update(told).digest("hex").slice(0, 16) } : {}) });
   const lineAsk = sessionLineAsk(root, input);
   if (finished(verdict.state)) {
     if (lineAsk) { process.stderr.write(lineAsk + "\n"); return 2; }
@@ -199,10 +203,10 @@ function hook(): number {
   if (state.blocks <= config.maxBlocks) {
     state.told = told;
     writeFileSync(stateFile, JSON.stringify(state));
-    log(`stopped the agent (${state.blocks} of ${config.maxBlocks})${told ? ": the criteria changed, a person decides" : ""}`);
-    process.stderr.write(`soz-guard: you are about to finish, but the work is not finished yet.\n${verdictReport(verdict, true)}\n`
-      + (told ? `If you stop now and change nothing else, you will not be stopped for these same changes again; say plainly\nin your final message that they wait for the user. ` : "")
-      + `(check ${state.blocks} of ${config.maxBlocks})\n` + (lineAsk ? lineAsk + "\n" : ""));
+    const message = `soz-guard: you are about to finish, but the work is not finished yet.\n${verdictReport(verdict, true)}\n`
+      + (told ? `If you stop now and change nothing else, you will not be stopped for these same changes again; say plainly\nin your final message that they wait for the user. ` : "");
+    log(`stopped the agent (${state.blocks} of ${config.maxBlocks})${told ? ": the criteria changed, a person decides" : ""}`, message);
+    process.stderr.write(message + `(check ${state.blocks} of ${config.maxBlocks})\n` + (lineAsk ? lineAsk + "\n" : ""));
     return 2;
   }
   if (lineAsk) { process.stderr.write(lineAsk + "\n"); return 2; }
@@ -363,6 +367,14 @@ function logCommand(args: string[]): number {
   }
   const path = join(root, OWN_DIR, "log.jsonl");
   const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(l => l.trim()) : [];
+  if (args.includes("--outcomes")) {
+    const entries: LogEntry[] = lines.flatMap(l => { try { return [JSON.parse(l) as LogEntry]; } catch { return []; } });
+    const { episodes: eps, notStopped } = episodes(entries);
+    const summary = summarize(eps, notStopped);
+    process.stdout.write(args.includes("--json") ? JSON.stringify({ summary, episodes: eps }, null, 2) + "\n" : outcomesText(eps, summary));
+    if (!v.ok) process.stdout.write(`\nThe log is broken at entry ${v.brokenAt}: ${v.why}; what it says may have been changed.\n`);
+    return 0;
+  }
   for (const l of lines.slice(-Number(flag(args, "--last") ?? 20))) {
     try {
       const e = JSON.parse(l) as { seq: number; at: string; event: string; state?: string; decision?: string; reason?: string; source?: string; findings?: unknown[]; criteria?: unknown[]; deferred?: unknown[]; checks?: { name: string; status: string }[]; proof?: { state: string }; debt?: unknown[] };
