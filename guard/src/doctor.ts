@@ -40,6 +40,8 @@ export type Diagnosis = {
   proof: "off" | "report" | "require";
   /** whether debt that goes up in the files a change touches holds the work (debt.ts), and the limits it counts by */
   debt: { mode: "off" | "report" | "require"; maxFileLines: number; maxFunctionLines: number; duplicateLines: number; off: string[] };
+  /** whether going past the scope the agent declared before its first edit holds the work (scope.ts) */
+  scope: "off" | "report" | "require";
   hooks: AgentHook[];
   lastRun: { at: string; what: string } | null;
   gate: Gate;
@@ -237,6 +239,7 @@ export function diagnose(dir: string): Diagnosis {
     proof: config.proof.mode,
     debt: { mode: config.debt.mode, maxFileLines: config.debt.maxFileLines, maxFunctionLines: config.debt.maxFunctionLines,
             duplicateLines: config.debt.duplicateLines, off: config.debt.disable },
+    scope: config.scope.mode,
     hooks: agentHooks(root),
     lastRun: lastRun(root),
     gate: serverGate(root),
@@ -305,12 +308,14 @@ export function sessionLine(d: Diagnosis, lang = language()): string {
   else if (d.proof === "report") parts.push(tr ? "Kod değişikliğini bir testin gösterip göstermediği bildirilir" : "Whether a test shows a change to the code is reported");
   if (d.debt.mode === "require") parts.push(tr ? "Değişen dosyalarda borç artamaz" : "Debt may not grow in the files a change touches");
   else if (d.debt.mode === "report") parts.push(tr ? "Değişen dosyalarda artan borç bildirilir" : "Debt that grows in the files a change touches is reported");
+  if (d.scope === "require") parts.push(tr ? "Değişiklik, ilk düzenlemeden önce bildirilen kapsamda kalır" : "A change stays in the scope declared before the first edit");
+  else if (d.scope === "report") parts.push(tr ? "Bildirilen kapsamın dışına çıkan değişiklik bildirilir" : "A change past the declared scope is reported");
   parts.push(gateWords(d.gate, tr, true));
   return `soz-guard · ${parts.join(" · ")}`;
 }
 
 /** For the agent, after the line: what the line means for its work. */
-export function sessionContext(d: Diagnosis, lang = language(), relay = false): string {
+export function sessionContext(d: Diagnosis, lang = language(), relay = false, session?: string): string {
   const tr = lang === "tr";
   const write = !relay ? ""
     : tr ? "Kullanıcının uygulaması bu satırı göstermiyor: ilk cevabının başına onu tek satır olarak, değiştirmeden yaz. "
@@ -325,7 +330,14 @@ export function sessionContext(d: Diagnosis, lang = language(), relay = false): 
          + "Artış gerekiyorsa dur ve kullanıcıya söyle; kabulü o verir. Projenin durumu: soz-guard debt. "
     : "Do not let debt grow in the files you touch: copied code, a file or function over the limit, a type check switched off, unfinished work, "
       + "a new file no test reaches, a package nothing uses. If it has to grow, stop and tell the user; they accept it. Where the project stands: soz-guard debt. ";
-  return `${sessionLine(d, lang)}\n${write}${proof}${debt}` + (tr
+  // the session is named in the command: with several sessions in one folder, a declaration is still this one's
+  const cmd = `soz-guard scope${session ? ` --session ${session}` : ""}`;
+  const scope = d.scope === "off" ? ""
+    : tr ? `İlk düzenlemeden önce neyi değiştireceğini bildir: ${cmd} \"<yol ya da glob>\"... (yeni paket gerekecekse dep:<paket>). `
+         + `Çalışırken başka dosyalar gerekirse hepsini tek seferde ${cmd} \"<yollar>\"... --why \"<neden>\" ile ekle; bu genişletme kullanıcıya gider ve kabulü o verir. `
+    : `Before your first edit, declare what you will change: ${cmd} \"<path or glob>\"... (dep:<package> for a new package). `
+      + `If you find more files are needed while working, add them all at once with ${cmd} \"<paths>\"... --why \"<why>\"; that widening goes to the user, who accepts it. `;
+  return `${sessionLine(d, lang)}\n${write}${proof}${debt}${scope}` + (tr
     ? "İşini bitirmek istediğinde soz-guard yukarıdakileri denetler; tanımlı test yoksa testleri sen çalıştır ve sonucunu söyle. "
       + "\"Sunucudaki soz-guard gate\", soz-guard'ın sunucuda push'u denetleyen kısmıdır; \"buradan doğrulanamadı\" onun bu makineden okunamadığını söyler, projenin kendi betikleriyle ilgisi yoktur. "
       + "Kullanıcı soz-guard'ın neyi koruduğunu sorarsa: soz-guard doctor."
@@ -371,6 +383,13 @@ export function doctorText(d: Diagnosis, lang = language()): string {
                          : "  Reported: debt that grows in the files a change touches is said; the work is not kept open for it.\n  Limits: ") + limits,
              require: (tr ? "  Zorunlu: değişikliğin dokunduğu dosyalarda borç artarsa iş, bir kişi kabul edene kadar açık kalır.\n  Sınırlar: "
                           : "  Required: if debt grows in the files a change touches, the work stays open until a person accepts it.\n  Limits: ") + limits }[d.debt.mode]);
+
+  h(tr ? "Kapsam (.soz-guard.json \"scope\")" : "Scope (.soz-guard.json \"scope\")");
+  out.push({ off: tr ? "  Kapalı." : "  Off.",
+             report: tr ? "  Bildirilir: ajanın ilk düzenlemeden önce bildirdiği kapsamın dışına çıkan dosyalar, sonradan genişletmeler, adı verilmemiş yeni\n  bağımlılıklar ve değişen imzalar söylenir; iş bundan dolayı açık kalmaz."
+                        : "  Reported: files past the scope the agent declared before its first edit, later widenings, new dependencies not named, and\n  changed signatures are said; the work is not kept open for them.",
+             require: tr ? "  Zorunlu: kapsam dışı bir dosya, sonradan genişletme, her şeyi kapsayan ya da hiç bildirilmemiş kapsam, adı verilmemiş yeni bağımlılık\n  ya da değişen imza, bir kişi kabul edene kadar işi açık tutar. Ajan bunları kendisi kapatamaz."
+                         : "  Required: a file past the scope, a later widening, an everything-scope or none at all, a new dependency not named, or a changed\n  signature keeps the work open until a person accepts it. The agent cannot clear them itself." }[d.scope]);
 
   h(tr ? "Kod kuralları (değişen satırlarda)" : "Code rules (on the changed lines)");
   const builtIn = d.rules.active.filter(id => !d.rules.own.some(r => r.id === id));

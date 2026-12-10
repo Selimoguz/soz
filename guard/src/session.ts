@@ -4,13 +4,14 @@
 // already uncommitted before the session, someone else's or an earlier agent's, is not this agent's.
 //
 // The snapshot is made with a copy of git's index (GIT_INDEX_FILE), so the working tree, the real index
-// and the branch are never touched; git only stores the files' contents as objects, as `git stash` does.
+// and the branch are never touched; git only stores the files' contents as objects, as `git stash` does, but in
+// soz-guard's own folder (.soz-guard/objects), not in .git: an agent's sandbox may not let it write there.
 // Limit: changes a person makes in the same folder while the agent works are counted as the agent's.
 
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, readdirSync, statSync, copyFileSync } from "node:fs";
 import { join, isAbsolute } from "node:path";
-import { CONFIG_FILE, OWN_DIR, excludesConfig } from "./scan.ts";
+import { CONFIG_FILE, OWN_DIR, excludesConfig, ownObjects, readOwnObjects, repoObjects } from "./scan.ts";
 import { type GuardState, guardState } from "./guard.ts";
 
 const SESSIONS = "sessions";
@@ -30,21 +31,29 @@ export function snapshotTree(root: string, exclude: string[]): string {
     const real = git(root, ["rev-parse", "--git-path", "index"]);
     const realPath = isAbsolute(real) ? real : join(root, real);
     if (existsSync(realPath)) copyFileSync(realPath, tmp);
-    const env = { GIT_INDEX_FILE: tmp };
-    const paths = ["--", ".", ...exclude.filter(g => !excludesConfig(g)).map(g => `:(exclude,glob)${g}`)];
+    // the objects git writes for it go to soz-guard's own folder; the repository's are read, never written
+    const objects = ownObjects(root);
+    mkdirSync(objects, { recursive: true });
+    const env = { GIT_INDEX_FILE: tmp, GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: repoObjects(root) };
+    // soz-guard's own folder is never part of the project. Where git ignores it (soz-guard init sees to that),
+    // it is not named: git refuses a pathspec that names an ignored path, even to exclude it. Where git does not,
+    // it is excluded here, or its objects and this very index would be read in as files.
+    const ownSeen = (() => { try { git(root, ["check-ignore", "-q", OWN_DIR]); return false; } catch { return true; } })();
+    const paths = ["--", ".", ...exclude.filter(g => !excludesConfig(g)).map(g => `:(exclude,glob)${g}`), ...(ownSeen ? [`:(exclude)${OWN_DIR}`] : [])];
     // excluded paths that are tracked stay as the index has them; untracked ones are not added
     git(root, ["add", "-A", ...paths], env);
-    // soz-guard's own folder is never part of the project. It is taken out afterwards rather than excluded
-    // by name: git refuses a pathspec that names a path its .gitignore ignores, even to exclude it.
-    git(root, ["rm", "-r", "-q", "--cached", "--ignore-unmatch", OWN_DIR], env);
-    return git(root, ["write-tree"], env);
+    // and what of it is tracked is taken out (from this copy of the index only, whatever it holds)
+    git(root, ["rm", "-r", "-q", "-f", "--cached", "--ignore-unmatch", OWN_DIR], env);
+    const tree = git(root, ["write-tree"], env);
+    readOwnObjects(root);                                    // what this process runs next can read the snapshot
+    return tree;
   } finally {
     rmSync(tmp, { force: true });
   }
 }
 
 /** TREE: the working tree at the start; GUARD: the hooks and soz-guard's instructions then (guard.ts). */
-type Baseline = { tree: string; at: string; source: string; guard?: GuardState };
+export type Baseline = { tree: string; at: string; source: string; guard?: GuardState };
 
 const file = (root: string, session: string) => join(root, OWN_DIR, SESSIONS, `${session.replace(/[^\w-]/g, "")}.json`);
 
@@ -52,6 +61,22 @@ export function readBaseline(root: string, session: string | undefined): Baselin
   if (!session) return null;
   try { return existsSync(file(root, session)) ? JSON.parse(readFileSync(file(root, session), "utf8")) as Baseline : null; }
   catch { return null; }
+}
+
+/** The sessions begun at or after SINCE (an instant, as git or the log writes it; null: all of them), oldest
+ * first: those a command run by hand in a terminal (check, accept, scope) may mean. */
+export function sessionsSince(root: string, since: string | null): (Baseline & { id: string })[] {
+  const dir = join(root, OWN_DIR, SESSIONS);
+  const from = since === null ? Number.NEGATIVE_INFINITY : Date.parse(since);
+  if (!existsSync(dir)) return [];
+  const all: (Baseline & { id: string })[] = [];
+  for (const f of readdirSync(dir).filter(f => /^[\w-]+\.json$/.test(f))) {   // not the .line, .touched, .pending files
+    try {
+      const b = JSON.parse(readFileSync(join(dir, f), "utf8")) as Baseline;
+      if (typeof b.tree === "string" && typeof b.at === "string" && !(Date.parse(b.at) < from)) all.push({ ...b, id: f.slice(0, -5) });
+    } catch { continue; }                                    // a baseline half written or broken is not one to judge by
+  }
+  return all.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 }
 
 /** At a session's start: record its baseline, unless it has one (a resumed session keeps its own). */

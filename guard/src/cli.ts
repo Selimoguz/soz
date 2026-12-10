@@ -27,13 +27,14 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import { scan, report, repoRoot, loadConfig, parseConfig, configAt, CONFIG_FILE, OWN_DIR, gitIgnored as gitIgnoredPath, gitTracked, gitShow } from "./scan.ts";
-import { evaluate, verdictReport, deferredReport, criteriaFingerprint, writeOwn, appendLog, verifyLog, ACCEPTED } from "./verdict.ts";
-import { startSession, readBaseline, snapshotTree, readTouched, recordTouched, repoPath, beforeShell, afterShell,
+import { type EvaluateOptions, evaluate, verdictReport, deferredReport, criteriaFingerprint, appendLog, verifyLog, addAccepted, ACCEPTED } from "./verdict.ts";
+import { type Baseline, sessionsSince, startSession, readBaseline, snapshotTree, readTouched, recordTouched, repoPath, beforeShell, afterShell,
          recordSessionLine, readSessionLine, markSessionLine, lineInReplies, codexOriginator } from "./session.ts";
 import { MARK, machineCommand, isThisSozGuard, powershellCommand, hookBody } from "./guard.ts";
 import { gate } from "./gate.ts";
 import { declareNoBehaviourChange, proofReport } from "./proof.ts";
 import { measure, worktree, inventoryReport } from "./debt.ts";
+import { readScope, scopePatterns, isEverything, commitTime } from "./scope.ts";
 import { manifestOf, digestOf } from "./package.ts";
 import { diagnose, diagnoseServer, doctorText, serverText, sessionLine, sessionContext, language } from "./doctor.ts";
 
@@ -117,7 +118,7 @@ function sessionStart(): number {
   try {
     const d = diagnose(root);
     line = sessionLine(d);
-    context = sessionContext(d, language(), relay);
+    context = sessionContext(d, language(), relay, input.session_id);
   } catch (e) {
     // the diagnosis never keeps a session from starting: it says it could not be made
     line = context = `soz-guard: ${language() === "tr" ? "neyi koruduğu okunamadı" : "what it guards could not be read"}: ${(e as Error).message}`;
@@ -154,12 +155,11 @@ function hook(): number {
   const root = repoRoot(dir);
   if (!root) return 0;                                            // not a git repository: nothing to compare
   const baseline = readBaseline(root, input.session_id);
-  // what the snapshot leaves out is for the session's start to say, not for the change
-  const range = baseline ? { base: baseline.tree, head: snapshotTree(root, configAt(root, baseline.tree).config.exclude) } : undefined;
-  // with the tracking hooks installed, a session answers only for the files it touched (several sessions,
-  // one folder); a session that touched nothing answers for nothing
-  const only = baseline && input.session_id && trackingInstalled(root) ? (readTouched(root, input.session_id) ?? new Set<string>()) : undefined;
-  const { verdict, config } = evaluate(dir, { range, only, guardBase: baseline?.guard, session: input.session_id, source: "hook" });
+  // with no record of where the session began, what it changed cannot be told from what was changed before it:
+  // the scope and the debt are not charged to it (one finding says they could not be checked)
+  const judging: EvaluateOptions = baseline && input.session_id ? sessionJudging(root, input.session_id, baseline)
+    : { unstarted: "hook", ...(input.session_id ? { session: input.session_id } : {}) };
+  const { verdict, config } = evaluate(dir, { ...judging, source: "hook" });
   // without a session id, one state per repository: two projects do not count each other's stops
   const key = input.session_id ? input.session_id.replace(/[^\w-]/g, "") : `default-${createHash("sha256").update(root).digest("hex").slice(0, 12)}`;
   const stateFile = join(tmpdir(), `soz-guard-${key}.json`);
@@ -175,7 +175,9 @@ function hook(): number {
          declared ? "no test shows the change, on the agent's word that it does not change behaviour" : ""].filter(Boolean).join("; "));
     // Codex expects JSON from a Stop hook that lets the agent stop; what the agent left, or says needs no test,
     // is told to the person here, by soz-guard, not left to the agent's final message
-    const told = [verdict.deferred.length ? `it left work as it is:\n${deferredReport(verdict)}` : "", declared ? proofReport(verdict.proof!, false) : ""].filter(Boolean);
+    // ... and so is a session whose start was not recorded: what it changed was not checked
+    const told = [verdict.deferred.length ? `it left work as it is:\n${deferredReport(verdict)}` : "", declared ? proofReport(verdict.proof!, false) : "",
+                  verdict.unstarted ? verdictReport({ ...verdict, findings: [], criteria: [], checks: [], debt: undefined, scope: undefined }, false) : ""].filter(Boolean);
     process.stdout.write(told.length
       ? JSON.stringify({ systemMessage: `soz-guard: the agent may stop (${verdict.state}), but ${told.join("\n")}` }) + "\n"
       : "{}\n");
@@ -243,11 +245,78 @@ const gitOut = (root: string, args: string[]) =>
 const flag = (args: string[], name: string) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-/** The verdict here and now: what changed since HEAD (or --base), checks run. Exit 0 only when finished. */
+/** How a session's change is judged, the same in the hook and in check and accept run for it: from the tree
+ * at the session's start to the working tree now, with that session's scope declarations. With the tracking
+ * hooks installed, a session answers only for the files it touched (a session that touched nothing, for nothing). */
+function sessionJudging(root: string, id: string, baseline: Baseline): EvaluateOptions {
+  // what the snapshot leaves out is for the session's start to say, not for the change
+  const range = { base: baseline.tree, head: snapshotTree(root, configAt(root, baseline.tree).config.exclude) };
+  const only = trackingInstalled(root) ? (readTouched(root, id) ?? new Set<string>()) : undefined;
+  return { range, ...(only ? { only } : {}), guardBase: baseline.guard, session: id, since: baseline.at };
+}
+
+type SessionChoice = { id: string; baseline: Baseline } | { id: null } | { ambiguous: (Baseline & { id: string })[] };
+
+/** Which agent session a command run by hand (check, accept, scope) is about: the one named with --session,
+ * else the one session begun here since the last commit; for check and accept, of those that have something to
+ * judge (a scope declared, or files changed since it began). With none, no session. With several, which one is
+ * meant cannot be told: that is said, never guessed. */
+function whichSession(root: string, args: string[], declaring = false): SessionChoice {
+  const named = flag(args, "--session");
+  if (named !== undefined) {
+    const baseline = readBaseline(root, named);
+    if (!baseline) throw new Error(`no session ${named} began here: the sessions are named when soz-guard check or accept cannot tell which one is meant`);
+    return { id: named, baseline };
+  }
+  const all = sessionsSince(root, commitTime(root, "HEAD"));
+  let live = all;
+  if (!declaring && all.length > 1) {
+    const declared = new Set(readScope(root).map(e => e.session).filter(Boolean));
+    const now = snapshotTree(root, loadConfig(root).exclude);
+    live = all.filter(s => declared.has(s.id) || s.tree !== now);
+  }
+  if (live.length === 1) return { id: live[0].id, baseline: live[0] };
+  return live.length ? { ambiguous: live } : { id: null };
+}
+
+function ambiguity(root: string, sessions: (Baseline & { id: string })[], cmd: string): string {
+  const declared = readScope(root);
+  return `Several agent sessions began here since the last commit, and which one this ${cmd} is about cannot be told:\n`
+    + sessions.map(s => `  ${s.id}  began ${s.at}, ${declared.filter(e => e.session === s.id).length} scope declaration(s)`).join("\n")
+    + `\nSay which: soz-guard ${cmd} --session <id>${cmd === "scope" ? " <patterns>... (the id is in what soz-guard said at your session's start)" : cmd === "accept" ? ' "<why>"' : ""}\n`;
+}
+
+/** ARGS without the flag NAME and its value. */
+const withoutFlag = (args: string[], name: string) => { const i = args.indexOf(name); return i < 0 ? args : [...args.slice(0, i), ...args.slice(i + 2)]; };
+
+const scopeOn = (root: string) => { try { return loadConfig(root).scope.mode !== "off"; } catch { return false; } };
+
+/** The verdict here and now: what changed since HEAD (or --base), checks run. Exit 0 only when finished. With
+ * "scope" on, it is a session's verdict, as the hook gives it: the session's (--session, or the one there is). */
 function check(args: string[]): number {
-  const { verdict } = evaluate(process.cwd(), { range: { base: flag(args, "--base") ?? "HEAD" }, checks: !args.includes("--no-checks") });
+  const root = repoRoot(process.cwd());
+  if (!root) throw new Error(`${process.cwd()} is not in a git repository; soz-guard looks at what changed, so it needs git`);
+  const base = flag(args, "--base");
+  let judging: EvaluateOptions = { range: { base: base ?? "HEAD" } };
+  let about = "";
+  if (scopeOn(root) && base !== undefined) {
+    judging = { ...judging, scope: false };
+    about = "The scope is a session's, so it is not judged with --base.\n";
+  } else if (scopeOn(root)) {
+    const s = whichSession(root, args);
+    if ("ambiguous" in s) {
+      if (args.includes("--json")) process.stdout.write(JSON.stringify({ state: "ambiguous", sessions: s.ambiguous.map(x => ({ id: x.id, at: x.at })) }, null, 2) + "\n");
+      else process.stdout.write(`soz-guard: not judged\n${ambiguity(root, s.ambiguous, "check")}`);
+      return 1;
+    }
+    if (s.id) {
+      judging = sessionJudging(root, s.id, s.baseline);
+      about = `The session ${s.id}'s change, from where it began (${s.baseline.at}).\n`;
+    } else judging = { ...judging, unstarted: "check" };
+  }
+  const { verdict } = evaluate(root, { ...judging, checks: !args.includes("--no-checks") });
   if (args.includes("--json")) process.stdout.write(JSON.stringify(verdict, null, 2) + "\n");
-  else process.stdout.write(`soz-guard: ${verdict.state}${args.includes("--no-checks") ? " (checks not run: --no-checks)" : ""}\n`
+  else process.stdout.write(`soz-guard: ${verdict.state}${args.includes("--no-checks") ? " (checks not run: --no-checks)" : ""}\n${about}`
     + `${args.includes("--no-checks") && verdict.state === "unchecked" ? ["Nothing open in what changed.", deferredReport(verdict)].filter(Boolean).join("\n") : verdictReport(verdict, false)}\n`);
   return finished(verdict.state) ? 0 : 1;
 }
@@ -283,7 +352,8 @@ function preCommit(args: string[]): number {
         + `(git stash --keep-index --include-untracked), and commit again.`;
     }
   }
-  const { verdict } = evaluate(root, { range: { base, head: staged }, checks: runChecks, source: "pre-commit" });
+  // the scope is an agent session's, judged by the hook and by check: a commit is not one
+  const { verdict } = evaluate(root, { range: { base, head: staged }, checks: runChecks, source: "pre-commit", scope: false });
   const ok = finished(verdict.state) && !note;
   if (ok && !verdict.checks.length) return 0;
   process.stderr.write(`soz-guard (pre-commit): ${ok ? verdict.state : "this commit is not finished"}\n`
@@ -316,7 +386,7 @@ function ci(args: string[]): number {
   const dirty = args.includes("--checks") ? filesOutside(root, base, "HEAD") : [];
   // "--criteria report": for a team that reviews changes to the tests in the pull request itself; the
   // checks run all the same
-  const { verdict } = evaluate(root, { range: { base, head: "HEAD" }, checks: args.includes("--checks") && !dirty.length, reuse: false, record: false,
+  const { verdict } = evaluate(root, { range: { base, head: "HEAD" }, checks: args.includes("--checks") && !dirty.length, reuse: false, record: false, scope: false,
                                        ...(criteriaMode ? { criteriaChanges: criteriaMode as "block" | "report" } : {}) });
   // the checks were asked for and could not run on exactly the branch: no answer, so not finished
   if (dirty.length && finished(verdict.state)) verdict.state = "unverified";
@@ -339,7 +409,7 @@ function replay(args: string[]): number {
   const rows = commits.map(c => {
     let parent: string;
     try { parent = gitOut(root, ["rev-parse", "--verify", "--quiet", `${c}^`]); } catch { parent = EMPTY_TREE; }
-    const { verdict } = evaluate(root, { range: { base: parent, head: c }, checks: false, record: false });
+    const { verdict } = evaluate(root, { range: { base: parent, head: c }, checks: false, record: false, scope: false });
     return { commit: c.slice(0, 10), subject: gitOut(root, ["log", "-1", "--format=%s", c]), state: verdict.state,
              unfinished: verdict.findings.length, criteria: verdict.criteria.length, findings: verdict.findings, criteriaChanges: verdict.criteria };
   });
@@ -365,10 +435,11 @@ function logCommand(args: string[]): number {
   const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(l => l.trim()) : [];
   for (const l of lines.slice(-Number(flag(args, "--last") ?? 20))) {
     try {
-      const e = JSON.parse(l) as { seq: number; at: string; event: string; state?: string; decision?: string; reason?: string; source?: string; findings?: unknown[]; criteria?: unknown[]; deferred?: unknown[]; checks?: { name: string; status: string }[]; proof?: { state: string }; debt?: unknown[] };
-      const what = e.event === "verdict" ? `${e.state} (${e.source}): ${e.findings?.length ?? 0} unfinished, ${e.criteria?.length ?? 0} criteria${e.deferred?.length ? `, ${e.deferred.length} left on the agent's word` : ""}${e.checks?.length ? ", " + e.checks.map(c => `${c.name} ${c.status}`).join(", ") : ""}${e.proof ? `, proof ${e.proof.state}` : ""}${e.debt?.length ? `, debt up in ${e.debt.length}` : ""}`
+      const e = JSON.parse(l) as { seq: number; at: string; event: string; state?: string; decision?: string; reason?: string; source?: string; findings?: unknown[]; criteria?: unknown[]; deferred?: unknown[]; checks?: { name: string; status: string }[]; proof?: { state: string }; debt?: unknown[]; scope?: unknown[]; patterns?: string[]; why?: string; session?: string | null; unstarted?: boolean };
+      const what = e.event === "verdict" ? `${e.state} (${e.source}): ${e.findings?.length ?? 0} unfinished, ${e.criteria?.length ?? 0} criteria${e.deferred?.length ? `, ${e.deferred.length} left on the agent's word` : ""}${e.checks?.length ? ", " + e.checks.map(c => `${c.name} ${c.status}`).join(", ") : ""}${e.proof ? `, proof ${e.proof.state}` : ""}${e.debt?.length ? `, debt up in ${e.debt.length}` : ""}${e.scope?.length ? `, ${e.scope.length} past the scope` : ""}${e.unstarted ? ", the session's start not recorded" : ""}`
         : e.event === "hook" ? e.decision : e.event === "accept" ? `accepted: ${e.reason}`
-        : e.event === "proof-none" ? `the agent says its change does not change behaviour: ${e.reason}` : e.event;
+        : e.event === "proof-none" ? `the agent says its change does not change behaviour: ${e.reason}`
+        : e.event === "scope" ? `${e.session ? `[${e.session}]  ` : e.session === null ? "[no session]  " : ""}${(e.patterns ?? []).join(" ")}${e.why ? `  (why: ${e.why})` : ""}` : e.event;
       process.stdout.write(`${String(e.seq).padStart(4)}  ${e.at}  ${e.event.padEnd(7)}  ${what}\n`);
     } catch { process.stdout.write(`      (unreadable line)\n`); }
   }
@@ -407,11 +478,45 @@ function debt(args: string[]): number {
   return 0;
 }
 
+/** soz-guard scope PATTERN... [--why "<why>"]: the agent says what it will change (scope.ts). Recorded in the
+ * chained log with the working tree as it is, which is what makes it the scope (nothing changed yet) or a
+ * widening (declared after a change, for a person to accept). With no pattern: the declarations so far. */
+function scope(args: string[]): number {
+  const root = repoRoot(process.cwd());
+  if (!root) throw new Error("not in a git repository");
+  const wi = args.indexOf("--why");
+  if (wi >= 0 && (args[wi + 1] === undefined || !args[wi + 1].trim())) throw new Error('--why needs the reason: --why "<why these files too>"');
+  const why = wi >= 0 ? args[wi + 1].trim() : "";
+  const si = args.indexOf("--session");
+  const patterns = scopePatterns(args.filter((a, i) => (wi < 0 || (i !== wi && i !== wi + 1)) && (si < 0 || (i !== si && i !== si + 1)) && !a.startsWith("--")));
+  if (!patterns.length) {
+    const entries = readScope(root).slice(-10);
+    process.stdout.write(entries.length ? `Scope declarations (the last ${entries.length}):\n${entries.map(e => `  ${e.at}  ${e.session ? `[${e.session}]  ` : ""}${e.patterns.join(" ")}${e.why ? `  (why: ${e.why})` : ""}`).join("\n")}\n`
+      : 'No scope declared. Before your first edit: soz-guard scope "<path or glob>"... [dep:<package>]\n');
+    return 0;
+  }
+  // a declaration is one session's: the one named, or the one there is; with several, the agent says which
+  const s = whichSession(root, args, true);
+  if ("ambiguous" in s) { process.stderr.write(`Not recorded. ${ambiguity(root, s.ambiguous, "scope")}`); return 1; }
+  const tree = snapshotTree(root, loadConfig(root).exclude);
+  appendLog(root, { event: "scope", session: s.id, tree, patterns, ...(why ? { why } : {}) });
+  // whether this is before the first edit: the tree is still the one the session began with (with no session, HEAD's)
+  let head = "";
+  try { head = execFileSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); } catch { head = ""; }
+  const first = s.id ? tree === s.baseline.tree : tree === head;
+  process.stdout.write(`Recorded: ${patterns.join(" ")}${why ? `  (why: ${why})` : ""}\n`
+    + (!s.id ? "No session's start is recorded here, so this scope cannot be checked against what you change: soz-guard's hooks did\nnot run when this session began (soz-guard doctor shows why). Tell the user.\n"
+      : first ? "Nothing has changed yet, so this is the scope: a change outside it is held for the user.\n"
+      : "Files have already changed, so this widens the scope: it is recorded for the user, who accepts it; it does not clear\nwhat it covers by itself. Say why in your final message.\n")
+    + (patterns.some(isEverything) ? "This covers every file, so it says nothing about what will change: the user is told, and accepts it or not.\n" : ""));
+  return 0;
+}
+
 /** A person accepts the current changes to what counts as finished. Typed in a terminal, never piped:
  * an agent runs commands without one. (On one machine this slows an agent down rather than stops it;
  * CI is where the rule is enforced.) */
 async function accept(args: string[]): Promise<number> {
-  const reason = args.filter(a => !a.startsWith("--")).join(" ").trim();
+  const reason = withoutFlag(args, "--session").filter(a => !a.startsWith("--")).join(" ").trim();
   if (!reason) throw new Error('why? soz-guard accept "<why these changes to the tests or rules are right>"');
   const root = repoRoot(process.cwd());
   if (!root) throw new Error("not in a git repository");
@@ -421,25 +526,41 @@ async function accept(args: string[]): Promise<number> {
       + `Take it out of git first (git rm --cached ${ACCEPTED}, and commit that), then accept again.\n`);
     return 1;
   }
+  // What is accepted: with "scope" on, a session's change, judged as the hook judges it (--session, or the one
+  // session there is; with several, it says so and accepts nothing). Otherwise what the last verdict stopped
+  // on: the hook judges a session's change, which only the hook's own record knows.
+  let criteria: { file: string; kind: string; detail: string; evidence: string }[];
+  let what: string;
+  let session: string | null = null;
+  if (scopeOn(root)) {
+    const s = whichSession(root, args);
+    if ("ambiguous" in s) { process.stderr.write(`Nothing accepted. ${ambiguity(root, s.ambiguous, "accept")}`); return 1; }
+    session = s.id;
+    const { verdict } = evaluate(root, { ...(s.id ? sessionJudging(root, s.id, s.baseline) : { range: { base: "HEAD" }, unstarted: "check" as const }), checks: false, record: false });
+    criteria = verdict.criteria;
+    what = s.id ? `The session ${s.id}'s change (from ${s.baseline.at}) has` : "What changed since the last commit has";
+  } else {
+    const lastPath = join(root, OWN_DIR, "last.json");
+    const last = existsSync(lastPath) ? JSON.parse(readFileSync(lastPath, "utf8")) as { criteria: typeof criteria; at: string } : null;
+    criteria = last?.criteria ?? [];
+    what = `The last verdict (${last?.at}) stopped on`;
+  }
+  if (!criteria.length) { process.stdout.write("Nothing to accept: no change to what counts as finished is waiting.\n"); return 0; }
+  process.stdout.write(`${what} these ${criteria.length} change(s) to what counts as finished${criteria.some(c => c.kind === "debt") ? " (debt: counts that went up)" : ""}:\n`
+    + `${criteria.map(c => `  ${c.file}  [${c.kind}] ${c.detail}`).join("\n")}\n`
+    + `They are accepted together, as one set: if any of them changes or another one appears, the whole set needs accepting again.\n`);
   if (!process.stdin.isTTY) {
     process.stderr.write("soz-guard accept needs a terminal: a person types it, an agent cannot.\n");
     return 2;
   }
-  // What is accepted is what the last verdict stopped on: the hook judges a session's change, which only
-  // the hook's own record knows; recomputing here against HEAD could name other changes.
-  const lastPath = join(root, OWN_DIR, "last.json");
-  const last = existsSync(lastPath) ? JSON.parse(readFileSync(lastPath, "utf8")) as { criteria: { file: string; kind: string; detail: string; evidence: string }[]; at: string } : null;
-  const criteria = last?.criteria ?? [];
-  if (!criteria.length) { process.stdout.write("Nothing to accept: the last verdict found no change to what counts as finished.\n"); return 0; }
-  process.stdout.write(`The last verdict (${last!.at}) stopped on these changes to what counts as finished${criteria.some(c => c.kind === "debt") ? " (debt: counts that went up)" : ""}:\n${criteria.map(c => `  ${c.file}  [${c.kind}] ${c.detail}`).join("\n")}\n`);
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const answer = await new Promise<string>(res => rl.question("Accept them? Type the whole word yes: ", a => { rl.close(); res(a); }));
   if (answer.trim().toLowerCase() !== "yes") {
     process.stdout.write(`Not accepted: only the whole word "yes" accepts${answer.trim() ? ` (you typed "${answer.trim()}")` : ""}. Run it again to accept.\n`);
     return 1;
   }
-  writeOwn(root, "accepted.json", { criteria: criteriaFingerprint(criteria as never), reason, at: new Date().toISOString() });
-  appendLog(root, { event: "accept", reason, criteria: criteria.map(c => `${c.file} ${c.kind}`), fingerprint: criteriaFingerprint(criteria as never) });
+  addAccepted(root, { criteria: criteriaFingerprint(criteria as never), reason, at: new Date().toISOString(), session });
+  appendLog(root, { event: "accept", session, reason, criteria: criteria.map(c => `${c.file} ${c.kind}`), fingerprint: criteriaFingerprint(criteria as never) });
   process.stdout.write("Accepted, for exactly these changes; any further change to the tests or rules, or debt that goes up again, needs accepting again.\n");
   return 0;
 }
@@ -701,6 +822,7 @@ async function main(argv: string[]): Promise<number> {
   if (cmd === "accept") return accept(rest);
   if (cmd === "proof") return proof(rest);
   if (cmd === "debt") return debt(rest);
+  if (cmd === "scope") return scope(rest);
   if (cmd === "log") return logCommand(rest);
   if (cmd === "gate") return gate(rest);
   if (cmd === "digest") return digest(rest);
@@ -712,7 +834,7 @@ async function main(argv: string[]): Promise<number> {
     else process.stdout.write(findings.length ? `Unfinished work in what changed:\n${report(findings)}\n` : "Nothing unfinished in what changed.\n");
     return findings.length ? 1 : 0;
   }
-  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" | proof --none "<why>" | debt [--json] [--top N] | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
+  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] [--session ID] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" [--session ID] | proof --none "<why>" | debt [--json] [--top N] | scope PATTERN... [--why "<why>"] [--session ID] | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
   return 2;
 }
 

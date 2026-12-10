@@ -24,6 +24,7 @@ import { type GuardState, guardState, guardChanges } from "./guard.ts";
 import { matchesAny } from "./rules.ts";
 import { type Proof, proveChange, proofReport } from "./proof.ts";
 import { type DebtGrowth, debtGrowth, debtReport } from "./debt.ts";
+import { type Scope, scopeOf, scopeReport, commitTime } from "./scope.ts";
 
 export type CheckResult = {
   name: string; run: string; status: "passed" | "failed" | "timeout" | "error";
@@ -45,6 +46,12 @@ export type Verdict = {
   proof?: Proof;
   /** Debt counts that went up in the files the change touched ("debt" in .soz-guard.json; debt.ts). */
   debt?: DebtGrowth[];
+  /** What changed against the scope the agent declared ("scope" in .soz-guard.json; scope.ts). */
+  scope?: Scope;
+  /** Why the scope (and, in the hook, the debt) could not be checked: no record of where the session began. */
+  unstarted?: string;
+  /** The agent session this verdict is about, when it is one's. */
+  session?: string;
 };
 
 const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -95,14 +102,25 @@ function runCheckOpen(root: string, c: Check): CheckResult {
   return { name: c.name, run: c.run, status: r.status === 0 ? "passed" : "failed", exitCode: r.status, seconds, tail };
 }
 
-type Accepted = { criteria: string; reason: string; at: string };
+type Accepted = { criteria: string; reason: string; at: string; session?: string | null };
 
 /** The fingerprint of a set of criteria changes, which a person's acceptance is bound to. */
 export const criteriaFingerprint = (changes: CriteriaChange[]) => sha256(JSON.stringify(changes.map(c => [c.file, c.kind, c.evidence])));
 
-export function readAccepted(root: string): Accepted | null {
+/** A person's acceptances, newest last: each is bound to exactly one set of criteria changes (and a session's
+ * scope findings carry the session in their evidence, so one session's acceptance never covers another's). */
+export function readAccepted(root: string): Accepted[] {
   const p = join(root, OWN_DIR, "accepted.json");
-  try { return existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) as Accepted : null; } catch { return null; }
+  try {
+    if (!existsSync(p)) return [];
+    const j = JSON.parse(readFileSync(p, "utf8")) as Accepted | { acceptances: Accepted[] };
+    return "acceptances" in j ? j.acceptances : [j];         // the one-acceptance file of earlier versions
+  } catch { return []; }
+}
+
+/** Adds an acceptance, keeping the last ones (several sessions may each wait for one). */
+export function addAccepted(root: string, a: Accepted) {
+  writeOwn(root, "accepted.json", { acceptances: [...readAccepted(root), a].slice(-50) });
 }
 
 export const ACCEPTED = `${OWN_DIR}/accepted.json`;
@@ -138,6 +156,16 @@ export type EvaluateOptions = {
   /** How a criteria change counts, instead of the config's "criteriaChanges": ci --criteria, for a team that
    * reviews such changes in the pull request. With "report" the checks still run. */
   criteriaChanges?: "block" | "report";
+  /** When the change began (the session's start), for which scope declarations are this change's; without it,
+   * when the range's base was committed. */
+  since?: string | null;
+  /** Judge the declared scope (scope.ts). CI, replay and pre-commit leave it out: declarations live in the
+   * local log and belong to an agent's session. */
+  scope?: boolean;
+  /** There is no record of where the session began ("hook": the hook ran without one; "check": no session began
+   * here since the base). What changed cannot be told apart from what was already changed, so nothing is
+   * charged to the agent as past the scope (nor, in the hook, as debt): one finding says it could not be checked. */
+  unstarted?: "hook" | "check";
   /** For the log: which session, and what asked for the verdict. */
   session?: string;
   source?: string;
@@ -207,16 +235,33 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
   const criteria = [...criteriaChanges(diff, before.config), ...runnerChanges(diff, before.config, atRev(range.base), after), ...guard];
   // Debt that went up in what changed (debt.ts), by the rules from before the change. With "require" it is the
   // person's to accept, like a change to the tests: the agent brings it down, or stops and hands it over.
-  const debt = before.config.debt.mode !== "off" ? debtGrowth(root, range, diff, before.config) : undefined;
+  const unstartedDebt = o.unstarted === "hook" && before.config.debt.mode !== "off";
+  const debt = before.config.debt.mode !== "off" && !unstartedDebt ? debtGrowth(root, range, diff, before.config) : undefined;
   if (debt && before.config.debt.mode === "require")
     for (const g of debt) criteria.push({ file: g.file, kind: "debt", evidence: sha256(JSON.stringify([g.file, g.measure, g.before, g.now, g.detail])),
                                           detail: `${g.measure} ${g.before} -> ${g.now}${g.detail ? ` (${g.detail})` : ""}` });
+  // The declared scope (scope.ts): with "require", what goes past it is the person's to accept, never the agent's.
+  // The range is the session's (from where it began) in the hook, and in check and accept run for a session: the
+  // declarations are that session's own, and so is a person's acceptance of what goes past them.
+  const unstartedScope = !!o.unstarted && o.scope !== false && before.config.scope.mode !== "off";
+  const scope = o.scope !== false && !unstartedScope
+    ? scopeOf(root, range, o.since !== undefined ? o.since : commitTime(root, range.base), diff, before.config, o.session ?? null) ?? undefined
+    : undefined;
+  if (scope && before.config.scope.mode === "require")
+    for (const f of scope.findings) criteria.push({ file: f.file, kind: "scope", evidence: sha256(JSON.stringify([o.session ?? null, f.kind, f.file, f.detail])), detail: `${f.kind}: ${f.detail}` });
+  // No record of the session's start: one finding, not findings that would charge what was there before to the agent.
+  const unstarted = (unstartedScope || unstartedDebt) && diff.status.size > 0
+    ? `the session's start was not recorded, so the ${[unstartedScope ? "scope" : "", unstartedDebt ? "debt" : ""].filter(Boolean).join(" and ")} of the changes could not be checked; nothing here is charged to the agent`
+    : undefined;
+  if (unstarted && ((unstartedScope && before.config.scope.mode === "require") || (unstartedDebt && before.config.debt.mode === "require")))
+    criteria.push({ file: "-", kind: "session", evidence: sha256(JSON.stringify([o.session ?? null, unstarted, diff.fingerprint])), detail: unstarted });
   const committed = committedAcceptance(root, range);
   if (committed !== null)
     criteria.push({ file: ACCEPTED, kind: "guard", evidence: sha256(`${ACCEPTED}\n${committed}`),
                     detail: "an acceptance is in git: a person accepts on their own machine, and an acceptance never travels with the change (git rm --cached it)" });
-  const accepted = committed === null ? readAccepted(root) : null;
-  const criteriaAccepted = criteria.length > 0 && accepted !== null && accepted.criteria === criteriaFingerprint(criteria) ? accepted.reason : null;
+  const fingerprint = criteriaFingerprint(criteria);
+  const accepted = committed === null ? readAccepted(root).find(a => a.criteria === fingerprint) ?? null : null;
+  const criteriaAccepted = criteria.length > 0 && accepted !== null ? accepted.reason : null;
   const criteriaOpen = criteria.length > 0 && (o.criteriaChanges ?? before.config.criteriaChanges) === "block" && !criteriaAccepted;
   // a changed config, accepted by a person: from now on it is the rules
   // (a proposed config is read all the same, so that a mistake in it is said at once, not after accepting)
@@ -263,7 +308,8 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
     : "unchecked";
 
   const verdict: Verdict = { state, change, config: configHash, at: new Date().toISOString(), range, findings, criteria, criteriaAccepted, checks, deferred,
-                            ...(foreign ? { foreign } : {}), ...(proof ? { proof } : {}), ...(debt ? { debt } : {}) };
+                            ...(foreign ? { foreign } : {}), ...(proof ? { proof } : {}), ...(debt ? { debt } : {}), ...(scope ? { scope } : {}),
+                            ...(unstarted ? { unstarted } : {}), ...(o.session ? { session: o.session } : {}) };
   if (o.record !== false) {
     writeOwn(root, "last.json", verdict);
     appendLog(root, {
@@ -275,6 +321,8 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
       ...(proof ? { proof: { state: proof.state, cases: proof.cases.filter(c => c.before === "fail" && c.now === "pass").map(c => c.name),
                              ...(proof.declared ? { declared: proof.declared.slice(0, 200) } : {}) } } : {}),
       ...(debt ? { debt: debt.map(g => `${g.file} ${g.measure} ${g.before}->${g.now}`) } : {}),
+      ...(scope ? { scope: scope.findings.map(f => `${f.kind} ${f.file}`) } : {}),
+      ...(unstarted ? { unstarted: true } : {}),
     });
   }
   return { root, config, verdict };
@@ -293,11 +341,31 @@ export function verdictReport(v: Verdict, forAgent: boolean): string {
   if (v.findings.length)
     parts.push(`Unfinished work in what changed:\n${v.findings.map(f => `  ${f.file}:${f.line}  [${f.rule}] ${f.text}`).join("\n")}`
       + (forAgent ? `\nFinish these. If one really has to stay unfinished, keep it, add "soz-guard: ignore <why>" to that line,\nand tell the user what is left and why. Do not hide it.` : ""));
-  const rules = v.criteria.filter(c => c.kind !== "debt");
+  const rules = v.criteria.filter(c => c.kind !== "debt" && c.kind !== "scope" && c.kind !== "session");
   if (rules.length)
     parts.push(`${v.criteriaAccepted ? "Changes to what counts as finished (accepted by a person: " + v.criteriaAccepted + ")" : "Changes to what counts as finished, which a person has to accept"}:\n`
       + rules.map(c => `  ${c.file}  [${c.kind}] ${c.detail}`).join("\n")
       + (forAgent && !v.criteriaAccepted ? `\nDo not weaken the tests, the CI or soz-guard's rules to get your work accepted. Undo this change, or, if it is\nright (a test that no longer applies), stop and ask the user: they accept it with  soz-guard accept "<why>"  in a terminal.` : ""));
+  // scope: as debt is, a hold with "require" (unless accepted), else only said
+  if (v.scope && (v.scope.findings.length || v.scope.uses.length)) {
+    const held = v.criteria.some(c => c.kind === "scope");
+    const holds = held && !v.criteriaAccepted;
+    if (forAgent ? holds : true)
+      parts.push(`${!v.scope.findings.length ? "Within the declared scope" : holds ? "Past the declared scope, which a person has to accept"
+          : held ? `Past the declared scope (accepted by a person: ${v.criteriaAccepted})` : "Past the declared scope (reported, not held)"}:\n`
+        + scopeReport(v.scope, forAgent, holds));
+  }
+  // no record of the session's start: one finding, held with "require" (unless accepted), else only said
+  if (v.unstarted) {
+    const held = v.criteria.some(c => c.kind === "session");
+    const holds = held && !v.criteriaAccepted;
+    parts.push(`${holds ? "Not checked, which a person has to accept" : held ? `Not checked (accepted by a person: ${v.criteriaAccepted})` : "Not checked (reported, not held)"}:\n`
+      + `  ${v.unstarted}.\n`
+      + (forAgent ? "  This is not yours to fix: stop and tell the user that the session's start was not recorded.\n"
+        : "  To have the next session checked: make sure soz-guard's hooks run (soz-guard doctor; in Codex, trust the folder and\n"
+          + "  approve them in /hooks), then open a new session: its start is recorded before the first edit.\n")
+      + (holds && !forAgent ? '  A person accepts it with  soz-guard accept "<why>"  if the changes are as they should be.' : "").trimEnd());
+  }
   // debt: as a hold ("require", unless accepted) or, with "report" or once accepted, only said
   if (v.debt?.length) {
     const holds = v.criteria.some(c => c.kind === "debt") && !v.criteriaAccepted;

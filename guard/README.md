@@ -231,6 +231,92 @@ block from one file to another can count as a copy until the old one is gone; a 
 separate process, not by importing it, counts as untested; code inside `.html` files is not read. Each is
 a count a person can accept with a reason.
 
+## Scope: the change stays where the agent said it would
+
+An agent asked to fix one thing sometimes also "improves" a shared file, adds a package, or changes what a
+function takes. Each can be right, but nobody asked for it. With `"scope"`, the agent says what it will
+change before its first edit, and soz-guard compares the change with that, file by file, the same way every
+time.
+
+```json
+{
+  "scope": { "mode": "require" }
+}
+```
+
+```
+soz-guard scope "src/orders/**" "src/shared/format.js"          # before the first edit
+soz-guard scope "dep:date-fns"                                  # a new package the task needs
+soz-guard scope "src/invoices/pdf.js" "src/reports/stock.js" --why "<why these are needed too>"   # found later, all at once
+soz-guard scope                                                 # the declarations so far
+```
+
+At the start of each session soz-guard tells the agent these commands with its session named
+(`soz-guard scope --session <id> ...`): a declaration belongs to one session.
+
+What is shown:
+
+| Finding | When |
+| --- | --- |
+| `undeclared` | files changed and no scope declared before the first edit |
+| `everything` | a scope like `**` that covers every file |
+| `outside` | a changed file no declaration covers |
+| `widened` | a declaration made after the first edit, once for each, with the files and packages it covers and its reason |
+| `dependency` | a package added that no `dep:` names, even when the manifest file is in the scope |
+| `signature` | an existing function whose parameters changed, or that was removed or renamed, even when its file is in the scope |
+
+- **The scope is what was declared before the first edit.** A declaration made later is a widening: it is
+  recorded and shown with its reason, and it does not clear what it covers. Files found while working go in
+  one widening with one `--why`, not one per file.
+- **The agent cannot accept its own widening.** With `"require"`, each finding keeps the work open until a
+  person accepts it with `soz-guard accept "<why>"`, the same flow as for a change to the tests. Once told,
+  the agent may stop and hand it over. With `"report"`, findings are said and the work is not held.
+  `"off"` (the default) checks nothing.
+- **No change, nothing held.** A session that changed nothing is not held for a missing declaration.
+- **The user's own changes are not the agent's.** Files already changed when the session started are left
+  out; only what changed after it counts.
+- **One session, one judgement.** The hook judges its own session: from where that session began, by that
+  session's declarations. `soz-guard check` and `soz-guard accept` judge a session the same way: the one
+  named with `--session <id>`, or the one session begun since the last commit that has something to judge.
+  When several sessions began in the same folder and which one is meant cannot be told, they say so, name
+  the sessions, and judge or accept nothing until one is named; `soz-guard scope` likewise records nothing.
+  A person's acceptance is bound to its session: another session's finding that looks the same is not
+  covered by it.
+- **No record of where the session began.** If the session's start was not recorded (the hooks were not
+  running yet, as in a Codex session opened before its hooks were approved), what the session changed cannot
+  be told from what was there before. Then nothing is charged to the agent as past the scope, nor, in the
+  hook, as debt; there is one finding: the session's start was not recorded, so the scope of the changes
+  could not be checked. With `"require"` the work stays open until a person accepts it; with `"report"` it is
+  said and not held. For the next session: make sure the hooks run (`soz-guard doctor`; in Codex, trust the
+  folder and approve them in `/hooks`), then open a new session, so its start is recorded before the first
+  edit. `soz-guard check` with no session begun since the last commit says the same.
+- **A new helper is not a finding.** Adding a function changes no existing signature.
+
+What is read reliably, and what is not:
+
+| | Read | Not read |
+| --- | --- | --- |
+| New packages | `package.json` (`dependencies`, `devDependencies`, `peerDependencies`, `optionalDependencies`), `requirements*.txt`, `pom.xml` (`groupId:artifactId`), `go.mod` | other manifests (Gradle, `pyproject.toml`, `Cargo.toml`, `*.csproj`, ...) |
+| Signatures | JS/TS top-level `function`s and `const` arrow or function expressions; Python top-level `def` | class methods, nested functions, Java, C#, other languages |
+
+For a changed signature, soz-guard also lists files outside the scope where the same name appears. That is a
+name search: it finds some uses and misses others (a re-export, a call by string, another module with the
+same name). It is shown as a hint for the person, never as proof that nothing else is affected, and it never
+holds the work.
+
+**Accepted together, as one set.** A person accepts all the findings that are open at that moment at once,
+and the acceptance is bound to exactly that set. `soz-guard accept` lists them before it asks. For example:
+the agent widened the scope to `src/orders/query.js`, and the person accepted it. Later a file outside the
+scope changes too, `src/invoices/pdf.js`. Now the open set is the widening and `src/invoices/pdf.js`
+together; it is a new set, so the earlier acceptance no longer matches it, and `soz-guard accept` lists
+both again, to be accepted together.
+
+Plainly: declarations are kept in the local log (`.soz-guard/log.jsonl`) and belong to agent sessions, so
+the scope is checked by the hook and by `soz-guard check` and `accept`, not in CI, `replay` or the
+pre-commit hook. A session's snapshots of the working tree are written as git objects under
+`.soz-guard/objects`, not into `.git`, so `soz-guard scope` and `check` run in an agent's sandbox that may
+not write `.git` (Codex's), without asking for more permissions.
+
 ## The criteria
 
 What "finished" means is defined by the tests, the CI configuration and `.soz-guard.json`. These
@@ -698,13 +784,14 @@ A rule with the id of a built-in rule replaces it.
 ## By hand
 
 ```sh
-soz-guard check              # the verdict on what changed since HEAD, checks run; exit 1 unless finished
+soz-guard check              # the verdict on what changed since HEAD (with "scope" on: a session's, --session ID), checks run; exit 1 unless finished
 soz-guard check --json
 soz-guard scan               # the static rules only
 soz-guard log                # the last verdicts, hook decisions and acceptances
 soz-guard log --verify       # whether the log's chain is intact
 soz-guard proof --none "<why>"   # the agent: this change does not change behaviour, so no test shows it
 soz-guard debt               # the whole project's debt, counted as the "debt" check counts it, worst files first
+soz-guard scope "<path or glob>"... [--why "<why>"] [--session <id>]   # the agent: what this change will touch; later, one widening with its reason
 ```
 
 ## What it guards against, and what it does not
