@@ -126,13 +126,73 @@ function largeFunctions(lines: string[], e: string, max: number): Count {
 
 const ESCAPES_JS = /(?::|\bas|<)\s*any\b(?!\w)|\bany\[\]|@ts-ignore|@ts-nocheck|@ts-expect-error|eslint-disable/g;
 const ESCAPES_PY = /#\s*type:\s*ignore|#\s*noqa|#\s*pylint:\s*disable/g;
+const ESCAPES_JVM = /@SuppressWarnings\b|@Suppress\b|\/\/\s*NOSONAR\b|\/\/\s*CHECKSTYLE:OFF\b/g;
+const ESCAPES_CS = /#pragma\s+warning\s+disable\b|\[SuppressMessage\b/g;
+const ESCAPES_GO = /\/\/\s*nolint\b/g;
+const ESCAPES_RS = /#!?\[allow\([^)]*\)\]/g;
 
 function typeEscapes(lines: string[], e: string): Count {
-  const re = JS_LIKE.includes(e) ? ESCAPES_JS : e === ".py" ? ESCAPES_PY : null;
+  const re = JS_LIKE.includes(e) ? ESCAPES_JS
+    : e === ".py" ? ESCAPES_PY
+    : e === ".java" || e === ".kt" ? ESCAPES_JVM
+    : e === ".cs" ? ESCAPES_CS
+    : e === ".go" ? ESCAPES_GO
+    : e === ".rs" ? ESCAPES_RS
+    : null;
   if (!re) return { n: 0 };
   let n = 0, first = 0;
   lines.forEach((l, i) => { const k = (l.match(re) ?? []).length; if (k && !first) first = i + 1; n += k; });
   return n ? { n, detail: `the first at line ${first}` } : { n: 0 };
+}
+
+const CONTROL_FLOW_C = /\b(?:if|else|for|while|switch|try|catch|finally|do|with)\b/;
+const CONTROL_FLOW_PY = /^(\s*)(?:if|for|async\s+for|while|try|with|async\s+with|match)\b.*:\s*(?:#.*)?$/;
+const CONTINUATION_PY = /^(\s*)(?:elif|else|except|finally|case)\b.*:\s*(?:#.*)?$/;
+
+/** Deepest control-flow nesting above MAX: ignores object literals, JSX, classes, and flat if/else-if chains. */
+function deepNesting(lines: string[], e: string, max: number): Count {
+  let deepest = 0, where = 0;
+  if (e === ".py") {
+    const stack: number[] = [];
+    lines.forEach((raw, i) => {
+      if (!raw.trim() || /^\s*#/.test(raw)) return;
+      const indent = raw.length - raw.trimStart().length;
+      while (stack.length && indent <= stack[stack.length - 1]) stack.pop();
+      if (CONTINUATION_PY.test(raw)) {
+        stack.push(indent);
+      } else if (CONTROL_FLOW_PY.test(raw)) {
+        stack.push(indent);
+        if (stack.length > deepest) { deepest = stack.length; where = i + 1; }
+      }
+    });
+  } else if (C_LIKE.includes(e)) {
+    // Each pushed boolean says whether that brace belongs to a control-flow statement.
+    const stack: boolean[] = [];
+    let controlDepth = 0;
+    lines.forEach((raw, i) => {
+      const line = bare(raw);
+      if (!line.includes("{") && !line.includes("}")) return;
+      let seg = "";
+      for (const ch of line) {
+        if (ch === "}") {
+          const wasControl = stack.pop();
+          if (wasControl) controlDepth--;
+          seg = "";
+        } else if (ch === "{") {
+          const isControl = CONTROL_FLOW_C.test(seg);
+          stack.push(isControl);
+          if (isControl) {
+            controlDepth++;
+            if (controlDepth > deepest) { deepest = controlDepth; where = i + 1; }
+          }
+          seg = "";
+        } else {
+          seg += ch;
+        }
+      }
+    });
+  }
+  return deepest > max ? { n: deepest - max, detail: `depth ${deepest} at line ${where} (limit ${max})` } : { n: 0 };
 }
 
 /** A line that says something of its own: not blank, not only brackets, not an import. */
@@ -225,18 +285,28 @@ function resolve(from: string, spec: string, files: Set<string>): string | null 
   return tries.find(t => files.has(t)) ?? null;
 }
 
-/** Source files no test reaches, through the imports the tests make and those make in turn. */
-function untested(tree: Tree, files: string[]): Map<string, Count> {
+const followed = (f: string) => JS_LIKE.includes(ext(f)) || ext(f) === ".py";
+const isPkgFile = (f: string) => f === "package.json" || f.endsWith("/package.json");
+
+/** Builds a lazy resolved-import lookup across TREE. */
+function makeImportGraph(tree: Tree): (f: string) => string[] {
   const all = new Set(tree.files);
-  const followed = (f: string) => JS_LIKE.includes(ext(f)) || ext(f) === ".py";
+  const cache = new Map<string, string[]>();
+  return (f: string) => {
+    if (!cache.has(f)) {
+      const t = tree.read(f);
+      const targets = t === null ? [] : [...new Set(specifiers(t, ext(f)).map(s => resolve(f, s, all)).filter((x): x is string => x !== null))].sort();
+      cache.set(f, targets);
+    }
+    return cache.get(f)!;
+  };
+}
+
+/** Source files no test reaches, through the imports the tests make and those make in turn. */
+function untested(files: string[], importsOf: (f: string) => string[]): Map<string, Count> {
   const sources = files.filter(f => followed(f) && !isTest(f) && !/\.d\.ts$/.test(f) && !/(?:^|\/)[^/]*\.config\.[^/]+$/.test(f) && !/(?:^|\/)__init__\.py$/.test(f));
   const reached = new Set<string>();
   const queue = files.filter(f => followed(f) && isTest(f));
-  const imports = new Map<string, string[]>();
-  const importsOf = (f: string) => {
-    if (!imports.has(f)) { const t = tree.read(f); imports.set(f, t === null ? [] : specifiers(t, ext(f)).map(s => resolve(f, s, all)).filter((x): x is string => x !== null)); }
-    return imports.get(f)!;
-  };
   while (queue.length) {
     const f = queue.pop()!;
     for (const g of importsOf(f)) if (!reached.has(g)) { reached.add(g); queue.push(g); }
@@ -244,16 +314,99 @@ function untested(tree: Tree, files: string[]): Map<string, Count> {
   return new Map(sources.filter(f => !reached.has(f)).map(f => [f, { n: 1, detail: "no test imports it, directly or through other code" }]));
 }
 
-/** Packages in package.json "dependencies" that no code imports and no script names. */
-function unusedDependencies(tree: Tree, files: string[]): Count {
-  const text = tree.read("package.json");
+/** Source files that participate in an import cycle (A -> B -> A). Deterministic shortest cycle per file. */
+function circularImports(files: string[], importsOf: (f: string) => string[], wanted: (f: string) => boolean): Map<string, Count> {
+  const sourceSet = new Set(files.filter(f => followed(f) && !isTest(f)));
+  const out = new Map<string, Count>();
+  for (const start of [...sourceSet].filter(wanted)) {
+    // BFS from start's direct source imports to find the shortest path back to start.
+    const parent = new Map<string, string>();
+    const queue: string[] = [];
+    for (const next of importsOf(start)) {
+      if (next === start) { out.set(start, { n: 1, detail: `${start} -> ${start}` }); break; }
+      if (sourceSet.has(next) && !parent.has(next)) { parent.set(next, start); queue.push(next); }
+    }
+    if (out.has(start)) continue;
+    let found: string[] | null = null;
+    for (let qi = 0; qi < queue.length && !found; qi++) {
+      const cur = queue[qi];
+      for (const next of importsOf(cur)) {
+        if (next === start) {
+          const path = [start];
+          let p: string | undefined = cur;
+          while (p && p !== start) { path.push(p); p = parent.get(p); }
+          path.push(start);
+          found = path.reverse();
+          break;
+        }
+        if (sourceSet.has(next) && !parent.has(next)) { parent.set(next, cur); queue.push(next); }
+      }
+    }
+    if (found) out.set(start, { n: 1, detail: found.join(" -> ") });
+  }
+  return out;
+}
+
+const ENTRY_NAME = /^(?:index|main|cli|app|server|worker|entry|page|layout|route|loading|error|not-found|middleware|global-error|template|default)\.[^/]+$/i;
+const ENTRY_DIR = /(?:^|\/)(?:bin|scripts|pages|app)\//;
+
+/** Files named as package entry points in any package.json (main, module, bin, exports), including dist->src mapping. */
+function packageEntryPoints(tree: Tree): Set<string> {
+  const entries = new Set<string>();
+  const all = new Set(tree.files);
+  const addTarget = (pkgDir: string, val: unknown) => {
+    if (typeof val === "string") {
+      const rel = posix(`${pkgDir}/${val}`);
+      if (all.has(rel)) entries.add(rel);
+      const srcMapped = rel.replace(/(^|\/)(?:dist|build)\//, "$1src/");
+      for (const candidate of [srcMapped, srcMapped.replace(/\.(?:m|c)?js$/, ".ts"), srcMapped.replace(/\.(?:m|c)?js$/, ".tsx")])
+        if (all.has(candidate)) entries.add(candidate);
+    } else if (val && typeof val === "object") {
+      for (const v of Object.values(val as Record<string, unknown>)) addTarget(pkgDir, v);
+    }
+  };
+  for (const f of tree.files.filter(isPkgFile)) {
+    const text = tree.read(f);
+    if (!text) continue;
+    try {
+      const pkg = JSON.parse(text) as { main?: unknown; module?: unknown; bin?: unknown; exports?: unknown };
+      const d = dirOf(f);
+      addTarget(d, pkg.main); addTarget(d, pkg.module); addTarget(d, pkg.bin); addTarget(d, pkg.exports);
+    } catch { /* unreadable package.json */ }
+  }
+  return entries;
+}
+
+/** Source files that no other file (source or test) imports, excluding standard entry points and route files. */
+function orphanModules(tree: Tree, files: string[], importsOf: (f: string) => string[]): Map<string, Count> {
+  const entryPoints = packageEntryPoints(tree);
+  const imported = new Set<string>();
+  for (const f of tree.files.filter(followed)) {
+    for (const g of importsOf(f)) if (g !== f) imported.add(g);
+  }
+  const out = new Map<string, Count>();
+  for (const f of files) {
+    if (!followed(f) || isTest(f)) continue;
+    if (/\.d\.ts$/.test(f) || /(?:^|\/)[^/]*\.config\.[^/]+$/.test(f) || /(?:^|\/)(?:__init__|__main__|conftest|setup)\.py$/.test(f)) continue;
+    const baseName = f.includes("/") ? f.slice(f.lastIndexOf("/") + 1) : f;
+    if (ENTRY_NAME.test(baseName) || ENTRY_DIR.test(f) || entryPoints.has(f)) continue;
+    if (!imported.has(f)) out.set(f, { n: 1, detail: "no other file imports it" });
+  }
+  return out;
+}
+
+/** Packages in a package.json's "dependencies" that no code under its folder imports and no script names. */
+function unusedDependenciesIn(tree: Tree, pkgPath: string, files: string[]): Count {
+  const text = tree.read(pkgPath);
   if (text === null) return { n: 0 };
   let pkg: { dependencies?: Record<string, string>; scripts?: Record<string, string> };
   try { pkg = JSON.parse(text); } catch { return { n: 0 }; }
   const deps = Object.keys(pkg.dependencies ?? {});
   if (!deps.length) return { n: 0 };
+  const pkgDir = dirOf(pkgPath);
+  const scope = pkgDir ? files.filter(f => f.startsWith(pkgDir + "/")) : files;
   const used = new Set<string>();
-  for (const f of files) {
+  for (const f of scope) {
     if (!JS_LIKE.includes(ext(f))) continue;
     const t = tree.read(f);
     if (t === null) continue;
@@ -263,6 +416,9 @@ function unusedDependencies(tree: Tree, files: string[]): Count {
   const unused = deps.filter(d => !used.has(d) && !new RegExp(`(?:^|[\\s/"'])${d.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}(?:$|[\\s/"'@])`).test(scripts)).sort();
   return unused.length ? { n: unused.length, detail: unused.join(", ") } : { n: 0 };
 }
+
+const packageFilesIn = (tree: Tree, config: Config) =>
+  tree.files.filter(f => isPkgFile(f) && !matchesAny(f, config.exclude) && !matchesAny(f, config.debt.exclude));
 
 /** Every count, for every file of TREE (ONLY: the files whose counts are wanted; the whole tree is still read
  * for what crosses files: copies, the tests' reach, the imports). */
@@ -281,6 +437,7 @@ export function measure(tree: Tree, config: Config, only?: Set<string>): Map<str
     const e = ext(f);
     if (on("large-file") && lines.length > d.maxFileLines) set(f, "large-file", { n: lines.length - d.maxFileLines, detail: `${lines.length} lines (limit ${d.maxFileLines})` });
     if (on("large-function")) set(f, "large-function", largeFunctions(lines, e, d.maxFunctionLines));
+    if (on("deep-nesting")) set(f, "deep-nesting", deepNesting(lines, e, d.maxNesting));
     if (on("type-escape")) set(f, "type-escape", typeEscapes(lines, e));
     if (on("unfinished")) {
       const { findings } = scanMarked(new Map([[f, lines.map((t, i) => [i + 1, t] as [number, string])]]), config);
@@ -288,24 +445,34 @@ export function measure(tree: Tree, config: Config, only?: Set<string>): Map<str
     }
   }
   if (on("duplicate")) for (const [f, c] of duplicates(tree, files, d.duplicateLines)) if (wanted(f)) set(f, "duplicate", c);
-  if (on("untested")) for (const [f, c] of untested(tree, files)) if (wanted(f)) set(f, "untested", c);
-  if (on("unused-dependency") && wanted("package.json")) set("package.json", "unused-dependency", unusedDependencies(tree, files));
+  const needsGraph = on("untested") || on("circular-import") || on("orphan-module");
+  if (needsGraph) {
+    const importsOf = makeImportGraph(tree);
+    if (on("untested")) for (const [f, c] of untested(files, importsOf)) if (wanted(f)) set(f, "untested", c);
+    if (on("circular-import")) for (const [f, c] of circularImports(files, importsOf, wanted)) set(f, "circular-import", c);
+    if (on("orphan-module")) for (const [f, c] of orphanModules(tree, files, importsOf)) if (wanted(f)) set(f, "orphan-module", c);
+  }
+  if (on("unused-dependency")) {
+    for (const pkgPath of packageFilesIn(tree, config))
+      if (wanted(pkgPath)) set(pkgPath, "unused-dependency", unusedDependenciesIn(tree, pkgPath, files));
+  }
   return out;
 }
 
-/** What went up, in the files DIFF touched (and package.json, whose unused packages any change can raise):
+/** What went up, in the files DIFF touched (and every package.json, whose unused packages any change can raise):
  * from RANGE's base to its head (the working tree when it has none). */
 export function debtGrowth(root: string, range: { base: string; head?: string }, diff: Diff, config: Config): DebtGrowth[] {
   const touched = [...diff.status].filter(([, s]) => s !== "D").map(([f]) => f);
   if (!touched.length) return [];
-  const keep = (f: string) => f === "package.json" || counted(f, config);
+  const keep = (f: string) => (isPkgFile(f) && !matchesAny(f, config.exclude) && !matchesAny(f, config.debt.exclude)) || counted(f, config);
   const now = range.head ? treeAt(root, range.head, keep) : worktree(root);
   const before = treeAt(root, range.base, keep);
   const fromOf = (f: string) => diff.status.get(f) === "R" ? diff.renamed.get(f) ?? f : f;
-  const nowCounts = measure(now, config, new Set([...touched, "package.json"]));
-  const beforeCounts = measure(before, config, new Set([...touched.map(fromOf), "package.json"]));
+  const pkgs = [...new Set([...packageFilesIn(now, config), ...packageFilesIn(before, config)])];
+  const nowCounts = measure(now, config, new Set([...touched, ...pkgs]));
+  const beforeCounts = measure(before, config, new Set([...touched.map(fromOf), ...pkgs]));
   const out: DebtGrowth[] = [];
-  for (const f of [...new Set([...touched, "package.json"])].sort()) {
+  for (const f of [...new Set([...touched, ...pkgs])].sort()) {
     const a = nowCounts.get(f) ?? {}, b = beforeCounts.get(fromOf(f)) ?? {};
     for (const m of MEASURES) {
       const n = a[m]?.n ?? 0, was = b[m]?.n ?? 0;
@@ -319,9 +486,12 @@ const WHAT: Record<Measure, string> = {
   "duplicate": "lines copied (in a block found elsewhere too)",
   "large-file": "lines over the file limit",
   "large-function": "lines over the function limit",
+  "deep-nesting": "control-flow nesting levels over the limit",
   "type-escape": "type checks or lint rules switched off",
   "unfinished": "unfinished work (TODO, empty function, swallowed error...)",
   "untested": "a source file no test reaches",
+  "circular-import": "a file in an import cycle",
+  "orphan-module": "a source file nothing imports",
   "unused-dependency": "packages in dependencies that nothing imports",
 };
 

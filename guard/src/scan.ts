@@ -55,13 +55,16 @@ export type Config = {
 export type ProofConfig = { mode: "off" | "report" | "require"; run: string; link: string[]; timeoutSeconds: number };
 
 /** What debt.ts counts per file. */
-export const DEBT_MEASURES = ["duplicate", "large-file", "large-function", "type-escape", "unfinished", "untested", "unused-dependency"] as const;
+export const DEBT_MEASURES = [
+  "duplicate", "large-file", "large-function", "deep-nesting", "type-escape",
+  "unfinished", "untested", "circular-import", "orphan-module", "unused-dependency",
+] as const;
 export type Measure = typeof DEBT_MEASURES[number];
 /** MODE: "off" (default), "report" (counted and said, the verdict unchanged) or "require" (a count that goes up
  * in a file the change touched keeps the work open until it comes down or a person accepts it). */
 export type DebtConfig = {
   mode: "off" | "report" | "require";
-  maxFileLines: number; maxFunctionLines: number; duplicateLines: number;
+  maxFileLines: number; maxFunctionLines: number; maxNesting: number; duplicateLines: number;
   disable: Measure[]; exclude: string[];
 };
 
@@ -90,7 +93,7 @@ export function parseConfig(text: string | null): Config {
   const config: Config = { rules: [...defaultRules], exclude: [...defaultExclude], disable: [], maxBlocks: 3,
                            checks: [], criteria: [...defaultCriteria], runners: [...defaultRunners], criteriaChanges: "block", assertions: "fewer",
                            proof: { mode: "off", run: "", link: ["node_modules"], timeoutSeconds: 300 },
-                           debt: { mode: "off", maxFileLines: 400, maxFunctionLines: 80, duplicateLines: 8, disable: [], exclude: [] } };
+                           debt: { mode: "off", maxFileLines: 400, maxFunctionLines: 80, maxNesting: 4, duplicateLines: 8, disable: [], exclude: [] } };
   if (text === null) return config;
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch (e) { throw new Error(`${CONFIG_FILE} is not valid JSON: ${(e as Error).message}`); }
@@ -105,7 +108,7 @@ export function parseConfig(text: string | null): Config {
     if (!d || typeof d !== "object") throw new Error(`${CONFIG_FILE}: "debt" is an object: ${JSON.stringify(d)}`);
     if (d.mode !== undefined && !["off", "report", "require"].includes(d.mode))
       throw new Error(`${CONFIG_FILE}: "debt.mode" is "off", "report" or "require", not ${JSON.stringify(d.mode)}`);
-    for (const k of ["maxFileLines", "maxFunctionLines", "duplicateLines"] as const)
+    for (const k of ["maxFileLines", "maxFunctionLines", "maxNesting", "duplicateLines"] as const)
       if (d[k] !== undefined && !(Number.isInteger(d[k]) && (d[k] as number) > 0))
         throw new Error(`${CONFIG_FILE}: "debt.${k}" is a whole number above 0: ${JSON.stringify(d[k])}`);
     if (d.disable !== undefined && (!Array.isArray(d.disable) || d.disable.some(m => !(DEBT_MEASURES as readonly string[]).includes(m))))
