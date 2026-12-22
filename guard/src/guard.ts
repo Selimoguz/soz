@@ -16,10 +16,13 @@ import { fileURLToPath } from "node:url";
 import { type CriteriaChange } from "./criteria.ts";
 
 export const MARK = "<!-- soz-guard -->";
-const SETTINGS = [".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json"];
+const SETTINGS = [".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json", ".cursor/hooks.json"];
 /** Codex can also hold hooks inline, or switch them off ([features] hooks = false), in its config.toml. */
 const CODEX_TOML = ".codex/config.toml";
-const INSTRUCTIONS = ["CLAUDE.md", "AGENTS.md"];
+const INSTRUCTIONS = [
+  "CLAUDE.md", "AGENTS.md", "GEMINI.md",
+  ".github/copilot-instructions.md", ".windsurfrules", ".cursor/rules/soz-guard.mdc",
+];
 
 /** What a file's guarding part is, as text, or null if the file (or its section) is not there. */
 export type GuardState = Record<string, string | null>;

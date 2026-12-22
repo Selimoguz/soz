@@ -123,7 +123,7 @@ export function ignoreReason(line: string): string | null {
 }
 
 /** "**" any path, "*" anything but "/", "?" one character. Paths use "/". */
-export function globToRegExp(glob: string): RegExp {
+export const globToRegExp = (glob: string): RegExp => {
   let re = "";
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i];
@@ -135,6 +135,125 @@ export function globToRegExp(glob: string): RegExp {
     else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
   }
   return new RegExp("^" + re + "$");
-}
+};
 
 export const matchesAny = (path: string, globs: string[]) => globs.some(g => globToRegExp(g).test(path));
+
+// --- Multiline block checks: empty catch / empty function split across consecutive added lines --------
+
+/** A comment that explains nothing (blank, or a bare stub word like "// ignore" or "/* empty *\/").
+ * A real explanation ("/* the verdict does not depend on the person's copy *\/") is not a stub. */
+const STUB_COMMENT = /^\s*(?:(?:\/\/|#)\s*(?:ignore|ignored|empty|noop|no-op|pass|skip|swallow|swallowed|nothing|do nothing|boş|yoksay|görmezden gel)?\s*|\/\*\s*(?:ignore|ignored|empty|noop|no-op|pass|skip|swallow|swallowed|nothing|do nothing|boş|yoksay|görmezden gel)?\s*\*\/\s*)$/i;
+
+const CATCH_OPEN = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?:\/\/.*|\/\*.*\*\/\s*)?$|\.catch\(\s*(?:\([^)]*\)|\w+)?\s*=>\s*\{\s*(?:\/\/.*|\/\*.*\*\/\s*)?$/;
+const STUB_WORDS = String.raw`ignore|ignored|empty|noop|no-op|pass|skip|swallow|swallowed|nothing|do nothing|boş|yoksay|görmezden gel`;
+const CATCH_INLINE_STUB = new RegExp(
+  String.raw`(?:\bcatch\s*(?:\([^)]*\))?|\.catch\(\s*(?:\([^)]*\)|\w+)?\s*=>)\s*\{\s*\/\*\s*(?:${STUB_WORDS})?\s*\*\/\s*\}`,
+  "i",
+);
+const PY_EXCEPT_OPEN = /^(\s*)except\b[^:\n]*:\s*(?:#.*)?$/;
+const PY_PASS = /^(\s*)(?:pass|\.\.\.)\s*(?:#.*)?$/;
+
+const EMPTY_FN_OPEN = [
+  /\bfunction\b[^{;]*\)\s*(?::\s*[\w<>\[\]|. ]+)?\s*\{\s*(?:\/\/.*|\/\*.*\*\/\s*)?$/,
+  /^\s*(?:public |private |protected |static |async |override )*(?!(?:if|for|while|switch|catch|constructor|function)\b)\w+\s*\([^)]*\)\s*(?::\s*[^{]+)?\{\s*(?:\/\/.*|\/\*.*\*\/\s*)?$/,
+  /\b(?:on[A-Z]\w*|handle[A-Z]\w*)\s*[=:]\s*\{?\s*(?:async\s*)?(?:\([^)]*\)|\w+)\s*=>\s*\{\s*(?:\/\/.*|\/\*.*\*\/\s*)?$/,
+  /^\s*(?:export\s+)?(?:(?:const|let|var)\s+|(?:public |private |protected |static |readonly |override )*)(?!noop\b|_\w*\b)\w+\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|\w+)\s*(?::\s*[^=]+)?=>\s*\{\s*(?:\/\/.*|\/\*.*\*\/\s*)?$/,
+];
+
+const BLOCK_CLOSE = /^\s*\}\s*(?:\}(?:\s*>.*|\s+[a-zA-Z][\w-]*=.*)?|[);,}]*\s*(?:\/\/.*|\/\*.*\*\/\s*)?)$/;
+
+const isBlankOrStub = (line: string): boolean => !line.trim() || STUB_COMMENT.test(line);
+
+export type BlockHit = {
+  line: number; column: number; rule: string; message: string; text: string;
+  /** Non-null when a line in the block carried "soz-guard: ignore <reason>". */
+  ignoredLine?: number;
+  /** True when a line in the block carried "soz-guard: ignore" with no reason. */
+  missingReason?: boolean;
+};
+
+/** Finds multiline swallowed-error and empty-function blocks across contiguous added lines LS.
+ * Respects applicable rules (by id), never joins across diff hunks, and honors "soz-guard: ignore <why>". */
+export function scanMultilineBlocks(ls: [number, string][], ext: string, applicableRules: Map<string, Rule>): BlockHit[] {
+  const hits: BlockHit[] = [];
+  const checkCatch = applicableRules.has("swallowed-error");
+  const checkEmptyFn = applicableRules.has("empty-function");
+  if (!checkCatch && !checkEmptyFn) return hits;
+
+  const inspectBlock = (startIdx: number, endIdx: number, rule: Rule, col: number) => {
+    let ignoredLine: number | undefined;
+    let missingReason = false;
+    for (let k = startIdx; k <= endIdx; k++) {
+      const reason = ignoreReason(ls[k][1]);
+      if (reason) { ignoredLine = ls[k][0]; break; }
+      if (reason === "") missingReason = true;
+    }
+    hits.push({
+      line: ls[startIdx][0], column: col, rule: rule.id, message: rule.message,
+      text: ls[startIdx][1].trim().slice(0, 160), ignoredLine, missingReason,
+    });
+  };
+
+  for (let i = 0; i < ls.length; i++) {
+    const [, text] = ls[i];
+
+    // Single-line catch with a bare stub comment: catch (e) { /* ignore */ }
+    if (checkCatch && C_LIKE.includes(ext)) {
+      const stub = CATCH_INLINE_STUB.exec(text);
+      if (stub) {
+        inspectBlock(i, i, applicableRules.get("swallowed-error")!, stub.index + 1);
+        continue;
+      }
+    }
+
+    // Python multiline: except ...:\n    pass  (or ...)
+    if (checkCatch && ext === ".py") {
+      const ex = PY_EXCEPT_OPEN.exec(text);
+      if (ex) {
+        const baseIndent = ex[1].length;
+        let passIdx = -1;
+        let realCode = false;
+        for (let j = i + 1; j < ls.length && j <= i + 12; j++) {
+          if (ls[j][0] !== ls[j - 1][0] + 1) break;
+          const t = ls[j][1];
+          if (!t.trim()) continue;
+          const indent = t.length - t.trimStart().length;
+          if (indent <= baseIndent) break;
+          if (STUB_COMMENT.test(t)) continue;
+          if (passIdx < 0 && PY_PASS.test(t)) { passIdx = j; continue; }
+          realCode = true;
+          break;
+        }
+        if (passIdx > 0 && !realCode) {
+          inspectBlock(i, passIdx, applicableRules.get("swallowed-error")!, ex.index + 1);
+          continue;
+        }
+      }
+    }
+
+    // C-like multiline catch { ... } or empty function { ... }
+    if (!C_LIKE.includes(ext)) continue;
+    const catchMatch = checkCatch ? CATCH_OPEN.exec(text) : null;
+    const fnMatch = !catchMatch && checkEmptyFn ? EMPTY_FN_OPEN.map(re => re.exec(text)).find(Boolean) ?? null : null;
+    const opener = catchMatch ?? fnMatch;
+    if (!opener) continue;
+    // Skip if opening and closing brace are on the same line (single-line rules handle that).
+    if (text.includes("}") && text.lastIndexOf("}") > text.lastIndexOf("{")) continue;
+
+    let closeIdx = -1;
+    let onlyEmptyOrStub = true;
+    for (let j = i + 1; j < ls.length && j <= i + 20; j++) {
+      if (ls[j][0] !== ls[j - 1][0] + 1) { onlyEmptyOrStub = false; break; }
+      const t = ls[j][1];
+      if (BLOCK_CLOSE.test(t)) { closeIdx = j; break; }
+      if (ignoreReason(t) !== null) continue;
+      if (!isBlankOrStub(t)) { onlyEmptyOrStub = false; break; }
+    }
+    if (closeIdx > i && onlyEmptyOrStub) {
+      const rule = applicableRules.get(catchMatch ? "swallowed-error" : "empty-function")!;
+      inspectBlock(i, closeIdx, rule, opener.index + 1);
+    }
+  }
+  return hits;
+}

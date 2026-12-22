@@ -161,15 +161,22 @@ export function junitCases(xml: string): Map<string, Outcome> {
   return cases;
 }
 
+const replaceToken = (command: string, token: string, value: string) =>
+  command.replace(new RegExp(`"\\{${token}\\}"|\\{${token}\\}`, "g"), () => `"${value}"`);
+
 /** Runs ITEM's test in DIR and reads its result from the JUnit report. An exit code alone says nothing about
  * which way a test went: no report, or no case with the item's tag, is an error (nothing is known). */
 export function runItem(dir: string, item: Item, env: Record<string, string | undefined>, timeoutSeconds: number): { outcome: Outcome; message: string } {
   // the package the gate built, given relative: this folder's own (the base's tests get the base's package)
   if (env.SOZ_GUARD_PACKAGE && !isAbsolute(env.SOZ_GUARD_PACKAGE)) env = { ...env, SOZ_GUARD_PACKAGE: join(dir, env.SOZ_GUARD_PACKAGE) };
+  if (item.test!.run.includes("{package}") && !env.SOZ_GUARD_PACKAGE)
+    return { outcome: "error", message: "the test command uses {package}, but no package was built ($SOZ_GUARD_PACKAGE is not set)" };
   const out = mkdtempSync(join(tmpdir(), "soz-junit-"));
   const report = join(out, "junit.xml");
   try {
-    const r = spawnSync(item.test!.run, { cwd: dir, shell: true, encoding: "utf8", env: { ...env, SOZ_GUARD_JUNIT: report },
+    let command = replaceToken(item.test!.run, "junit", report);
+    if (env.SOZ_GUARD_PACKAGE) command = replaceToken(command, "package", env.SOZ_GUARD_PACKAGE);
+    const r = spawnSync(command, { cwd: dir, shell: true, encoding: "utf8", env: { ...env, SOZ_GUARD_JUNIT: report },
                                           timeout: timeoutSeconds * 1000, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
     const tail = `${r.stdout ?? ""}${r.stderr ?? ""}`.replace(/\r/g, "").trim().split("\n").slice(-8).join("\n");
     if (r.error) return { outcome: "error", message: r.error.message };

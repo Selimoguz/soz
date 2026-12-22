@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { type Rule, defaultRules, defaultExclude, ignoreReason, matchesAny } from "./rules.ts";
+import { type Rule, defaultRules, defaultExclude, ignoreReason, matchesAny, scanMultilineBlocks } from "./rules.ts";
 import { defaultRunners } from "./runners.ts";
 
 export type Finding = { file: string; line: number; column: number; rule: string; message: string; text: string };
@@ -285,12 +285,36 @@ export function scanMarked(lines: Map<string, [number, string][]>, config: Confi
     if (matchesAny(file, config.exclude)) continue;
     const ext = file.slice(file.lastIndexOf(".")).toLowerCase();
     const applicable = rules.filter(({ r }) => (!r.extensions || r.extensions.includes(ext)) && !(r.exclude && matchesAny(file, r.exclude)));
+    const reportedLines = new Set<number>();
+    const deferredByLine = new Map<number, Deferred>();
     for (const [line, text] of ls) {
       const reason = ignoreReason(text);
       const hit = applicable.map(({ r, re }) => ({ r, m: re.exec(text) })).find(x => x.m);
-      if (reason) { deferred.push({ file, line, rule: hit?.r.id ?? null, reason, text: text.trim().slice(0, 160) }); continue; }
-      if (hit) findings.push({ file, line, column: hit.m!.index + 1, rule: hit.r.id, text: text.trim().slice(0, 160),
-                               message: hit.r.message + (reason === "" ? `; "soz-guard: ignore" needs its reason after it` : "") });
+      if (reason) {
+        const d: Deferred = { file, line, rule: hit?.r.id ?? null, reason, text: text.trim().slice(0, 160) };
+        deferred.push(d);
+        deferredByLine.set(line, d);
+        continue;
+      }
+      if (hit) {
+        reportedLines.add(line);
+        findings.push({ file, line, column: hit.m!.index + 1, rule: hit.r.id, text: text.trim().slice(0, 160),
+                        message: hit.r.message + (reason === "" ? `; "soz-guard: ignore" needs its reason after it` : "") });
+      }
+    }
+    const applicableById = new Map(applicable.map(({ r }) => [r.id, r]));
+    for (const b of scanMultilineBlocks(ls, ext, applicableById)) {
+      if (b.ignoredLine !== undefined) {
+        const d = deferredByLine.get(b.ignoredLine);
+        if (d && d.rule === null) d.rule = b.rule;
+        continue;
+      }
+      if (reportedLines.has(b.line)) continue;
+      reportedLines.add(b.line);
+      findings.push({
+        file, line: b.line, column: b.column, rule: b.rule, text: b.text,
+        message: b.message + (b.missingReason ? `; "soz-guard: ignore" needs its reason after it` : ""),
+      });
     }
   }
   return { findings, deferred };

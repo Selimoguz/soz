@@ -82,7 +82,13 @@ export function runCheck(root: string, c: Check): CheckResult {
 function runCheckOpen(root: string, c: Check): CheckResult {
   const started = Date.now();
   const timeout = (c.timeoutSeconds ?? 600) * 1000;
-  const r = spawnSync(c.run, { cwd: root, encoding: "utf8", shell: true, timeout, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
+  let command = c.run;
+  if (command.includes("{package}")) {
+    const pkg = process.env.SOZ_GUARD_PACKAGE;
+    if (!pkg) return { name: c.name, run: c.run, status: "error", exitCode: null, seconds: 0, tail: "the check uses {package}, but SOZ_GUARD_PACKAGE is not set" };
+    command = command.replace(/"\{package\}"|\{package\}/g, () => `"${pkg}"`);
+  }
+  const r = spawnSync(command, { cwd: root, encoding: "utf8", shell: true, timeout, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
   const seconds = Math.round((Date.now() - started) / 100) / 10;
   const output = `${r.stdout ?? ""}${r.stderr ?? ""}`.replace(/\r/g, "").split("\n");
   // a holdout check's output goes only to the person's file, which can hold more of it
