@@ -428,7 +428,7 @@ with `actions/checkout`, set `fetch-depth: 0` (a shallow clone is said plainly, 
 
 **Run soz-guard in CI from a source the pull request cannot change**: a published version pinned by
 number, or a commit of soz-guard's own repository pinned by hash. Never from a copy inside the
-repository being checked, which the agent's branch could have edited. (`npx @sezeren/soz-guard@0.7.1 ci ...`, by
+repository being checked, which the agent's branch could have edited. (`npx @sezeren/soz-guard@0.9.0 ci ...`, by
 exact version; the package is scoped, so `npx soz-guard@...` would ask npm for a different package.)
 
 ## On the server: the gate in front of what goes live
@@ -493,6 +493,20 @@ model saying "done" changes nothing. Approving, confirming and taking out need a
 an agent cannot do them. A decision to take an item out holds for the item as it was worded then: reworded
 and approved again, it is judged again. A complete task says what it rests on ("2 proven on this delivery,
 1 taken out by a person"), not that everything was proven.
+
+### Local and CI acceptance tasks (without a server gate)
+
+You can use the same `acceptance/<task>.json` Red→Green verification locally or in GitHub Actions CI without setting up a bare git server:
+
+```sh
+soz-guard task init T1 "Contract reachable from Terms menu"   # creates acceptance/T1.json
+soz-guard task approve T1 --base main                         # terminal-only; stored outside repo (~/.soz-guard/task-approvals)
+soz-guard task check T1                                       # runs each approved item on base and delivery (Red->Green)
+soz-guard task confirm T1 A2                                  # terminal-only confirmation for a person-proved or already-true item
+soz-guard task check --ci --base origin/main --html .soz-guard/evidence.html
+```
+
+Approvals and confirmations are stored outside the repository under `~/.soz-guard/task-approvals/` (`SOZ_GUARD_HOME` moves it) and refuse non-TTY input so an agent cannot self-approve or commit approvals into git. In CI (`--ci`), soz-guard evaluates the branch's `acceptance/*.json` tasks against `--base` (or `origin/$GITHUB_BASE_REF`) and can write a combined HTML report via `--html`.
 
 ### Only task deliveries
 
@@ -711,7 +725,7 @@ still waits for them. If it goes on working instead, or changes the tests or rul
 stopped again, within `maxBlocks` like any other stop. Without a session id (an older client), the
 count of stops is kept per repository.
 
-## Visual decision report & CI summaries
+## Visual decision report, live app verification & CI summaries
 
 For a human reviewer who wants a 30-second verdict without reading hundreds of diff lines:
 
@@ -719,12 +733,16 @@ For a human reviewer who wants a 30-second verdict without reading hundreds of d
 soz-guard report                                        # writes .soz-guard/evidence.html
 soz-guard report --from-last --lang tr                  # instant Turkish HTML from .soz-guard/last.json
 soz-guard report --evidence test-results/screenshots    # embeds PNG/JPG/WebP screenshots as base64
+soz-guard report --start "npm run dev" --health-url http://127.0.0.1:3000/health --tasks
 soz-guard ci --base origin/main --checks --markdown --html .soz-guard/evidence.html
 ```
 
-Both the single-file HTML report and `--markdown` (which also appends to `GITHUB_STEP_SUMMARY` on GitHub Actions) organize findings into three sections: **1. What You Can Trust**, **2. What Lacks Proof**, and **3. What Needs a Human Decision**.
+- **Live app startup (`--start` + `--health-url`).** Available on both `soz-guard report` and `soz-guard task check`. soz-guard starts the application, waits until `--health-url` responds with HTTP 2xx/3xx (default 30s, `--start-timeout N`), exposes `SOZ_GUARD_URL` (`{url}`) and `SOZ_GUARD_EVIDENCE_DIR` (`{evidence}`) to every check and task test, automatically embeds any PNG/JPG/WebP screenshots saved to `SOZ_GUARD_EVIDENCE_DIR` into `evidence.html`, and cleanly terminates the entire process tree when finished.
+- **Task verdicts in HTML (`--tasks`).** `soz-guard report --tasks` (or `soz-guard task check --html`) renders each acceptance task item into the same three human sections: **1. What You Can Trust**, **2. What Lacks Proof**, and **3. What Needs a Human Decision**.
 
-In checks and task commands, `{package}` (and `{junit}` in task commands) expand cross-platform on Windows `cmd.exe` and POSIX shells alongside `$SOZ_GUARD_PACKAGE` / `$SOZ_GUARD_JUNIT`.
+Both the single-file HTML report and `--markdown` (which also appends to `GITHUB_STEP_SUMMARY` on GitHub Actions) organize findings into those three sections.
+
+In checks and task commands, `{package}`, `{url}`, `{evidence}` (and `{junit}` in task commands) expand cross-platform on Windows `cmd.exe` and POSIX shells alongside `$SOZ_GUARD_PACKAGE`, `$SOZ_GUARD_URL`, `$SOZ_GUARD_EVIDENCE_DIR`, and `$SOZ_GUARD_JUNIT`.
 
 ## Other agents: a git hook, Codex, Cursor and more
 
@@ -856,6 +874,8 @@ soz-guard log --outcomes     # after each stop: fixed, not fixed, handed to a pe
 soz-guard proof --none "<why>"   # the agent: this change does not change behaviour, so no test shows it
 soz-guard debt               # the whole project's debt, counted as the "debt" check counts it, worst files first
 soz-guard scope "<path or glob>"... [--why "<why>"] [--session <id>]   # the agent: what this change will touch; later, one widening with its reason
+soz-guard task init|approve|confirm|check [...]                        # local & CI acceptance tasks (Red->Green without a bare server)
+soz-guard report [--start "<cmd>" --health-url <url>] [--tasks]        # single-file HTML decision report with live app startup & auto-screenshots
 ```
 
 ## What it guards against, and what it does not

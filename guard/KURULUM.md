@@ -1,7 +1,7 @@
 # soz-guard: kurulum, deneme ve kaldırma
 
 Bu belge ekipte bir deneme içindir: nasıl kurulur, kurduktan sonra ne görülür, beğenilmezse nasıl
-durdurulur ve nasıl tamamen kaldırılır. Buradaki her komut soz-guard 0.5 sürümüyle denendi.
+durdurulur ve nasıl tamamen kaldırılır. Buradaki her komut soz-guard 0.9 sürümüyle güncellenmiştir.
 
 ## Ne yapar
 
@@ -188,7 +188,7 @@ Proje klasöründe (denendi: proje kurulumdan önceki hâline döner):
 Sunucuda: `hooks/pre-receive` ve `hooks/post-receive` dosyalarını silin, depo klasöründeki `.soz-guard/` klasörünü silin (önce
 `log.jsonl`'i saklayın), `npm uninstall -g soz-guard`.
 
-## Görsel karar raporu ve borç takibi
+## Görsel karar raporu, canlı uygulama testi, kapsam ve yerel kabul görevleri
 
 Diff satırlarını tek tek okumadan 30 saniyede karar vermek için tek dosyalık (çevrimdışı) HTML rapor üretebilirsiniz:
 
@@ -196,8 +196,20 @@ Diff satırlarını tek tek okumadan 30 saniyede karar vermek için tek dosyalı
 soz-guard report --lang tr                          # .soz-guard/evidence.html üretir
 soz-guard report --from-last --lang tr              # son karardan anında üretir
 soz-guard report --evidence e2e/ekran-goruntuleri   # PNG/JPG ekran görüntülerini rapora gömer
+soz-guard report --start "npm run dev" --health-url http://127.0.0.1:3000/health --tasks --lang tr
 soz-guard ci --base origin/main --checks --markdown --html .soz-guard/evidence.html
 ```
+
+- **Canlı uygulama başlatma (`--start` + `--health-url`):** Uygulamayı ayağa kaldırır, sağlık adresi 2xx/3xx dönene kadar bekler, testlere `SOZ_GUARD_URL` (`{url}`) ve `SOZ_GUARD_EVIDENCE_DIR` (`{evidence}`) verir, o klasöre yazılan ekran görüntülerini otomatik olarak `evidence.html` içine gömer ve bitince tüm süreç ağacını temizce kapatır.
+- **Yerel ve CI kabul görevleri (sunucu kapısı olmadan):**
+  ```sh
+  soz-guard task init T1 "Sözleşme menüden açılmalı"
+  soz-guard task approve T1 --base main      # terminal zorunlu, repo dışında saklanır
+  soz-guard task check T1                    # önce başarısız, sonra geçen (Red->Green) kanıt
+  soz-guard task confirm T1 A2               # kişi onaylı maddeyi kapatır
+  soz-guard task check --ci --base origin/main --html .soz-guard/evidence.html
+  ```
+- **Kapsam (`scope`) ve sonuç günlüğü (`log --outcomes`):** `.soz-guard.json` içinde `"scope": { "mode": "require" }` ile ajanın düzenleme öncesi beyan ettiği klasörlerin dışına çıkması yakalanır; `soz-guard log --outcomes` her durdurma sonrası işin gerçekten düzelip düzelmediğini ölçer.
 
 Rapor üç sade bölümden oluşur: **1. Güvenebileceğin**, **2. Kanıtı Eksik Olan**, **3. Kişinin Karar Vermesi Gereken**. Teknik borç radarı kopya kod, uzun dosya/fonksiyon, aşırı iç içe geçme (`deep-nesting`), döngüsel import (`circular-import`), yetim modül (`orphan-module`), tip/lint kaçışları (JS/TS, Python, Java/Kotlin, C#, Go, Rust) ve monorepo `package.json` kullanılmayan bağımlılıklarını takip eder.
 
