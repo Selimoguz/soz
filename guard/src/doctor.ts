@@ -8,7 +8,7 @@
 // The difference it exists for: a project that has a test command does not mean soz-guard runs it. Only the checks
 // in .soz-guard.json run when the agent tries to finish; the rest is a test the project has and nobody runs here.
 
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, realpathSync } from "node:fs";
 import { join, isAbsolute, resolve } from "node:path";
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
@@ -145,7 +145,11 @@ function codexTrust(root: string): { projectTrusted: boolean | null; approved: {
   if (text === null) return { projectTrusted: null, approved: null };
   const win = process.platform === "win32";
   const same = (a: string, b: string) => {
-    const n = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
+    const n = (p: string) => {
+      let r = p;
+      try { r = (realpathSync.native ?? realpathSync)(p); } catch { /* path may not exist on this machine */ }
+      return r.replace(/\\/g, "/").replace(/\/+$/, "");
+    };
     return win ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b);
   };
   // the TOML tables, by header; a key is quoted with ' (literal) or " (escaped)
