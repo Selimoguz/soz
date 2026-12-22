@@ -41,6 +41,17 @@ git("init", "-q"); writeFileSync(join(project, ".gitignore"), "node_modules/\n")
 
 const init = spawnSync(process.execPath, [installed, "init"], { cwd: project, encoding: "utf8" });
 check("init runs from the installed package, with plain node", init.status === 0 && init.stdout.includes("Stop hook added"));
+
+// which build wrote the log: the commit the package was built from, never the commit of the project it is installed in
+const builtFrom = execFileSync("git", ["rev-parse", "HEAD"], { cwd: guard, encoding: "utf8" }).trim();
+const buildFile = join(project, "node_modules", "@sezeren", "soz-guard", "dist", "build.json");
+const built = existsSync(buildFile) ? JSON.parse(readFileSync(buildFile, "utf8")) as { commit: string | null; dirty: boolean } : null;
+check("the package says which commit it was built from", built?.commit === builtFrom);
+spawnSync(process.execPath, [installed, "check"], { cwd: project, encoding: "utf8" });
+const written = readFileSync(join(project, ".soz-guard", "log.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l) as { guardBuild?: string });
+check("... and its log entries name that build, not the project's commit",
+      written.length > 0 && written.every(e => e.guardBuild === `git:${builtFrom.slice(0, 12)}${built?.dirty ? "-dirty" : ""}`)
+      && !written.some(e => e.guardBuild?.includes(git("rev-parse", "HEAD").trim().slice(0, 12))));
 const command: string = JSON.parse(readFileSync(join(project, ".claude", "settings.json"), "utf8")).hooks.Stop[0].hooks[0].command;
 check("the hook it installs runs the compiled code, with no experimental flag",
       command.includes(join("node_modules", "@sezeren", "soz-guard", "dist", "cli.js")) && !command.includes("strip-types"));
