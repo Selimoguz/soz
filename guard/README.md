@@ -42,7 +42,16 @@ Requires Node 18 or newer and git. Install it once per machine, then set it up i
 npm install -g @sezeren/soz-guard
 cd path/to/your/project
 soz-guard init
+# or start with a preset and GitHub Actions workflow:
+soz-guard init --preset vibe --github
 ```
+
+Available presets:
+
+- `--preset vibe`: turns on `debt.mode = "require"` and (when a runner is recognised) `proof.mode = "report"`.
+- `--preset team`: `assertions = "any-change"`, `debt.mode = "require"`, `proof.mode = "require"`.
+- `--preset strict`: like `team`, plus `proof.mutate = true` (bounded mutation check on changed lines).
+- `--github`: adds `.github/workflows/soz-guard.yml` (read-only permissions, `fetch-depth: 0`, Markdown PR summary in `GITHUB_STEP_SUMMARY`, and `.soz-guard/evidence.html` uploaded as an artifact). Existing workflow files are never overwritten.
 
 (Installed globally, not as a project dependency, so that the hook works the same on every machine,
 whatever the project's own `node_modules` hold.)
@@ -166,12 +175,17 @@ both itself:
 - **When.** Only when everything else holds (no unfinished work, the checks passed), because it runs the
   tests twice. Once a change is shown, the result is kept for exactly that change.
 - **`soz-guard init` fills in `run`** for a runner it recognises for certain, and leaves `"mode"`
-  `"off"`: `node --test` as the `"test"` script (its own `--` flags kept), or pytest from its settings
-  (`pytest.ini`, `[tool.pytest...]` in `pyproject.toml`, `[tool:pytest]` in `setup.cfg`, `[pytest]` in
-  `tox.ini`), started the first way that answers on that machine (`pytest`, `python -m pytest`, ...).
-  Anything else (jest, mocha and vitest need a reporter set up, a script with more than one command, a
-  flag whose value is the next word) gets no command: init says so rather than guessing. An existing
+  `"off"` (unless a `--preset` sets it): `node --test` as the `"test"` script (its own `--` flags kept),
+  locally installed `vitest` (`node_modules/.bin/vitest`), locally installed `jest` with `jest-junit`, or
+  pytest from its settings (`pytest.ini`, `[tool.pytest...]` in `pyproject.toml`, `[tool:pytest]` in
+  `setup.cfg`, `[pytest]` in `tox.ini`), started the first way that answers on that machine (`pytest`,
+  `python -m pytest`, ...). Anything else gets no command: init says so rather than guessing. An existing
   `.soz-guard.json` is not changed; init shows the `"proof"` to add.
+- **Bounded mutation check (`"mutate": true`).** Optional second pass after a Red→Green proof: mutates
+  changed code lines in a temporary copy (`===`↔`!==`, `>=`↔`<`, `<=`↔`>`, `&&`↔`||`, `true`↔`false`,
+  up to `maxMutants`, default `6`, within `mutateBudgetSeconds`, default `60`). If every mutant survives,
+  proof becomes `missing` (work stays `open`); if the time budget runs out before a mutant is killed,
+  proof becomes `unverified` (never `proven`).
 - **`"mode"`.** `"off"` (the default) does not run it; `"report"` says what it found and leaves the
   verdict as it is; `"require"` keeps the work `open` without a proof, and `unverified` when the tests
   could give no answer. `"timeoutSeconds"` is 300 per run.
@@ -194,6 +208,7 @@ is other work); new debt does not come in unseen.
     "mode": "require",
     "maxFileLines": 400,
     "maxFunctionLines": 80,
+    "maxNesting": 4,
     "duplicateLines": 8
   }
 }
@@ -206,10 +221,13 @@ What is counted, per file:
 | `duplicate` | lines in a block of `duplicateLines` lines (blank lines, lone brackets and imports left out) that is also somewhere else |
 | `large-file` | lines over `maxFileLines` |
 | `large-function` | lines over `maxFunctionLines`, summed over the functions that are over it (brace languages and Python) |
-| `type-escape` | `any`, `@ts-ignore`, `@ts-nocheck`, `@ts-expect-error`, `eslint-disable`; in Python `# type: ignore`, `# noqa`, `# pylint: disable` |
-| `unfinished` | what the static rules find (TODO, empty function, swallowed error, ...), across the whole file |
+| `deep-nesting` | control-flow nesting depth over `maxNesting` (ignores object literals, JSX, classes, and flat `if`/`else if` chains) |
+| `type-escape` | `any`, `@ts-ignore`, `@ts-nocheck`, `@ts-expect-error`, `eslint-disable`; Python `# type: ignore`, `# noqa`, `# pylint: disable`; Java/Kotlin `@SuppressWarnings`, `@Suppress`, `// NOSONAR`; C# `#pragma warning disable`, `[SuppressMessage`; Go `//nolint`; Rust `#[allow(...)]` |
+| `unfinished` | what the static rules find (TODO, single- or multi-line empty function / swallowed error, ...), across the whole file |
 | `untested` | a JS/TS or Python source file that no test file imports, directly or through other code |
-| `unused-dependency` | packages in `package.json` `"dependencies"` that no code imports and no script names |
+| `circular-import` | a source file participating in an import cycle (`src/a.ts -> src/b.ts -> src/a.ts`) |
+| `orphan-module` | a source file imported by no other file (excluding entry points such as `index.*`, `cli.*`, `pages/*`, and `package.json` `main`/`bin`/`exports`) |
+| `unused-dependency` | packages in any `package.json` `"dependencies"` (monorepos supported) that no code under its folder imports and no script names |
 
 - **Before and now.** "Before" is the code the change started from: the session's start in the hook,
   HEAD for `soz-guard check`, the base in CI. There is no separate record to keep or to get out of date.
@@ -579,7 +597,24 @@ still waits for them. If it goes on working instead, or changes the tests or rul
 stopped again, within `maxBlocks` like any other stop. Without a session id (an older client), the
 count of stops is kept per repository.
 
-## Other agents: a git hook, and Codex
+## Visual decision report & CI summaries
+
+For a human reviewer who wants a 30-second verdict without reading hundreds of diff lines:
+
+```sh
+soz-guard report                                        # writes .soz-guard/evidence.html
+soz-guard report --from-last --lang tr                  # instant Turkish HTML from .soz-guard/last.json
+soz-guard report --evidence test-results/screenshots    # embeds PNG/JPG/WebP screenshots as base64
+soz-guard ci --base origin/main --checks --markdown --html .soz-guard/evidence.html
+```
+
+Both the single-file HTML report and `--markdown` (which also appends to `GITHUB_STEP_SUMMARY` on GitHub Actions) organize findings into three sections: **1. What You Can Trust**, **2. What Lacks Proof**, and **3. What Needs a Human Decision**.
+
+In checks and task commands, `{package}` (and `{junit}` in task commands) expand cross-platform on Windows `cmd.exe` and POSIX shells alongside `$SOZ_GUARD_PACKAGE` / `$SOZ_GUARD_JUNIT`.
+
+## Other agents: a git hook, Codex, Cursor and more
+
+In addition to Claude Code and Codex hooks, `guard.ts` watches `.cursor/hooks.json` and any `<!-- soz-guard -->` section in `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `.windsurfrules`, and `.cursor/rules/soz-guard.mdc` (files without a `<!-- soz-guard -->` section are ignored). Runner protection also covers `package.json` `pre*`/`post*` lifecycle script additions and the test sections of Maven (`pom.xml`), Gradle (`build.gradle*`), Cargo (`Cargo.toml`), and .NET (`*.csproj`, `Directory.Build.props`, `*.runsettings`).
 
 ```sh
 soz-guard init --git             # a git pre-commit hook, for any agent and for people

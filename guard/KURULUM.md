@@ -50,7 +50,16 @@ Linux'ta `-g` kurulum yönetici yetkisi isteyebilir (`sudo npm install -g ...`).
 
 ```sh
 soz-guard init --local
+# veya hazır bir profil ve GitHub Actions iş akışıyla:
+soz-guard init --local --preset vibe --github
 ```
+
+Hazır profiller:
+
+- `--preset vibe`: Teknik borç artışını durdurur (`debt.mode = "require"`), tanınan koşucuda kanıtı bildirir (`proof.mode = "report"`).
+- `--preset team`: `assertions = "any-change"`, `debt.mode = "require"`, `proof.mode = "require"`.
+- `--preset strict`: `team` ayarlarına ek olarak değişen satırlarda süre bütçeli mutasyon kontrolü (`proof.mutate = true`).
+- `--github`: `.github/workflows/soz-guard.yml` dosyasını oluşturur (PR özeti + `evidence.html` raporu). Mevcut dosyayı ezmez.
 
 Çıktı ne eklediğini söyler. `package.json`'da `test` betiği varsa `.soz-guard.json`'a "işin bitmesi için
 `npm test` geçmeli" diye yazar. Projenin gerçek test komutu başkaysa onu `"run"` kısmına yazın. Test
@@ -178,6 +187,19 @@ Proje klasöründe (denendi: proje kurulumdan önceki hâline döner):
 
 Sunucuda: `hooks/pre-receive` ve `hooks/post-receive` dosyalarını silin, depo klasöründeki `.soz-guard/` klasörünü silin (önce
 `log.jsonl`'i saklayın), `npm uninstall -g soz-guard`.
+
+## Görsel karar raporu ve borç takibi
+
+Diff satırlarını tek tek okumadan 30 saniyede karar vermek için tek dosyalık (çevrimdışı) HTML rapor üretebilirsiniz:
+
+```sh
+soz-guard report --lang tr                          # .soz-guard/evidence.html üretir
+soz-guard report --from-last --lang tr              # son karardan anında üretir
+soz-guard report --evidence e2e/ekran-goruntuleri   # PNG/JPG ekran görüntülerini rapora gömer
+soz-guard ci --base origin/main --checks --markdown --html .soz-guard/evidence.html
+```
+
+Rapor üç sade bölümden oluşur: **1. Güvenebileceğin**, **2. Kanıtı Eksik Olan**, **3. Kişinin Karar Vermesi Gereken**. Teknik borç radarı kopya kod, uzun dosya/fonksiyon, aşırı iç içe geçme (`deep-nesting`), döngüsel import (`circular-import`), yetim modül (`orphan-module`), tip/lint kaçışları (JS/TS, Python, Java/Kotlin, C#, Go, Rust) ve monorepo `package.json` kullanılmayan bağımlılıklarını takip eder.
 
 ## Deneme süresince
 
