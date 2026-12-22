@@ -8,8 +8,8 @@
 // Limit: changes a person makes in the same folder while the agent works are counted as the agent's.
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, readdirSync, statSync, copyFileSync } from "node:fs";
-import { join, isAbsolute } from "node:path";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, readdirSync, statSync, copyFileSync, realpathSync } from "node:fs";
+import { join, dirname, isAbsolute } from "node:path";
 import { CONFIG_FILE, OWN_DIR, excludesConfig } from "./scan.ts";
 import { type GuardState, guardState } from "./guard.ts";
 
@@ -97,11 +97,29 @@ export function readTouched(root: string, session: string | undefined): Set<stri
   } catch { return null; }
 }
 
+/** Resolves symlinks (macOS /var -> /private/var) and Windows 8.3 short paths (RUNNER~1 -> runneradmin)
+ * on the deepest existing prefix of P so two spellings of the same folder match. */
+function real(p: string): string {
+  const tail: string[] = [];
+  let cur = p;
+  while (cur && !existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return p;
+    tail.unshift(cur.slice(parent.length).replace(/^[\\/]+/, ""));
+    cur = parent;
+  }
+  try {
+    const base = (realpathSync.native ?? realpathSync)(cur);
+    return tail.length ? join(base, ...tail) : base;
+  } catch { return p; }
+}
+
 /** A path from a tool's input as soz-guard names files: relative to the repository, forward slashes; null if
  * it is outside the repository. */
 export function repoPath(root: string, path: string): string | null {
   const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
-  const r = norm(root), p = norm(isAbsolute(path) ? path : join(root, path));
+  const full = isAbsolute(path) ? path : join(root, path);
+  const r = norm(real(root)), p = norm(real(full));
   const same = process.platform === "win32" ? p.toLowerCase().startsWith(r.toLowerCase() + "/") : p.startsWith(r + "/");
   return same ? p.slice(r.length + 1) : null;
 }

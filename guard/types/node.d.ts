@@ -16,6 +16,7 @@ declare module "node:fs" {
   export function chmodSync(path: string, mode: number): void;
   /** "junction" links a folder on Windows without the rights a symbolic link needs; elsewhere it is ignored. */
   export function symlinkSync(target: string, path: string, type?: "dir" | "file" | "junction"): void;
+  export const realpathSync: { (path: string): string; native?: (path: string) => string };
 }
 
 declare module "node:path" {
