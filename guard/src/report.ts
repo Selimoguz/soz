@@ -305,3 +305,67 @@ export function renderHtmlReport(v: Verdict, options: ReportOptions = {}): strin
 </html>
 `;
 }
+
+/** Renders a concise Markdown decision summary for GitHub/GitLab PR comments and $GITHUB_STEP_SUMMARY. */
+export function renderMarkdownReport(v: Verdict, options: { lang?: "tr" | "en"; baseRef?: string; note?: string } = {}): string {
+  const lang = options.lang ?? "en";
+  const t = COPY[lang];
+  const st = t.states[v.state];
+  const icon = { verified: "✅", unchecked: "⚠️", unverified: "❓", open: "❌" }[v.state];
+  const passedChecks = v.checks.filter(c => c.status === "passed");
+  const failedChecks = v.checks.filter(c => c.status === "failed");
+  const errChecks = v.checks.filter(c => c.status === "timeout" || c.status === "error");
+  const rulesCriteria = v.criteria.filter(c => c.kind !== "debt");
+  const openCount = v.findings.length + failedChecks.length + (v.criteriaAccepted ? 0 : rulesCriteria.length);
+
+  const out: string[] = [
+    `## ${icon} soz-guard: ${st.label}${options.baseRef ? ` (\`${options.baseRef}\`)` : ""}`,
+    "",
+    st.sub,
+    "",
+    `| ${t.statChecks} | ${t.statIssues} | ${t.statDebt} | ${t.statDeferred} |`,
+    `|---:|---:|---:|---:|`,
+    `| ${passedChecks.length} | ${openCount} | ${(v.debt ?? []).length} | ${v.deferred.length} |`,
+    "",
+    `### ${t.trust}`,
+  ];
+
+  const trust: string[] = [];
+  for (const c of passedChecks)
+    trust.push(`- **${c.name}** (\`${c.run}\`) — ${t.passedCheck} (${c.seconds}s${c.reused ? `, ${t.reused}` : ""})`);
+  if (v.proof?.state === "proven") {
+    trust.push(`- **${t.proofProven}:** ${v.proof.cases.map(c => c.name).join("; ")}`);
+    if (v.proof.mutation && v.proof.mutation.total > 0) {
+      const m = v.proof.mutation;
+      trust.push(`- **${t.mutation}:** ${m.killed}/${m.total} killed${m.survived ? `, ${m.survived} survived` : ""}${m.budgetExceeded ? " (budget reached)" : ""}`);
+    }
+  }
+  out.push(...(trust.length ? trust : [`- _${t.emptyTrust}_`]), "", `### ${t.lacks}`);
+
+  const lacks: string[] = [];
+  if (v.state === "unchecked") lacks.push(`- ${st.sub}`);
+  for (const c of errChecks)
+    lacks.push(`- **${c.name}** (\`${c.run}\`) — ${c.status === "timeout" ? t.timeoutCheck : t.errorCheck}`);
+  if (v.proof) {
+    if (v.proof.state === "missing") lacks.push(`- **${t.proofMissing}:** ${v.proof.detail}`);
+    else if (v.proof.state === "unverified") lacks.push(`- **${t.proofUnverified}:** ${v.proof.detail}`);
+    else if (v.proof.state === "declared") lacks.push(`- **${t.proofDeclared}:** ${v.proof.declared ?? v.proof.detail}`);
+  }
+  out.push(...(lacks.length ? lacks : [`- _${t.emptyLacks}_`]), "", `### ${t.decide}`);
+
+  const decide: string[] = [];
+  for (const c of failedChecks)
+    decide.push(`- **${t.failedCheck}:** \`${c.name}\` (exit ${c.exitCode ?? "?"})`);
+  for (const f of v.findings)
+    decide.push(`- \`${f.file}:${f.line}\` **[${f.rule}]** — ${f.message}`);
+  for (const c of rulesCriteria)
+    decide.push(`- \`${c.file}\` **[${c.kind}]** — ${c.detail}${v.criteriaAccepted ? ` _(${t.accepted}: ${v.criteriaAccepted})_` : ""}`);
+  for (const g of v.debt ?? [])
+    decide.push(`- \`${g.file}\` **[${g.measure}]** ${g.before} → ${g.now}${g.detail ? ` (${g.detail})` : ""}`);
+  for (const d of v.deferred)
+    decide.push(`- \`${d.file}:${d.line}\` **[ignore]** — ${d.reason}`);
+  out.push(...(decide.length ? decide : [`- _${t.emptyDecide}_`]));
+
+  if (options.note?.trim()) out.push("", `> ${options.note.trim().replace(/\n/g, "\n> ")}`);
+  return out.join("\n") + "\n";
+}

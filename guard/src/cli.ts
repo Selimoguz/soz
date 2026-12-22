@@ -19,7 +19,7 @@
 //                                      installs the hooks (Claude Code by default), a .soz-guard.json and
 //                                      soz-guard's section in CLAUDE.md / AGENTS.md
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync } from "node:fs";
 import { join, dirname, isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -36,7 +36,7 @@ import { declareNoBehaviourChange, proofReport } from "./proof.ts";
 import { measure, worktree, inventoryReport } from "./debt.ts";
 import { manifestOf, digestOf } from "./package.ts";
 import { diagnose, diagnoseServer, doctorText, serverText, sessionLine, sessionContext, language } from "./doctor.ts";
-import { renderHtmlReport, loadEvidenceImages } from "./report.ts";
+import { renderHtmlReport, renderMarkdownReport, loadEvidenceImages } from "./report.ts";
 
 const self = fileURLToPath(import.meta.url);
 const here = dirname(self);
@@ -324,8 +324,28 @@ function ci(args: string[]): number {
   const note = dirty.length ? `\nThe required checks were not run: ${dirty.length} file(s) in the folder differ from the branch's last commit `
     + `(${dirty.slice(0, 5).join(", ")}${dirty.length > 5 ? ", ..." : ""}),\nand checks run on the folder would not be checking the branch. `
     + `Run soz-guard ci in a clean checkout of the branch; files a build makes (outputs, reports) go in "exclude" in ${CONFIG_FILE}.\n` : "";
-  if (args.includes("--json")) process.stdout.write(JSON.stringify(dirty.length ? { ...verdict, notRun: dirty } : verdict, null, 2) + "\n");
-  else process.stdout.write(`soz-guard ci (against ${baseRef}): ${verdict.state}\n${verdictReport(verdict, false)}\n${note}`);
+  const htmlOut = flag(args, "--html");
+  const langArg = flag(args, "--lang");
+  if (langArg && langArg !== "tr" && langArg !== "en")
+    throw new Error(`--lang is "tr" or "en", not ${JSON.stringify(langArg)}`);
+  const lang = (langArg as "tr" | "en" | undefined) ?? language();
+  if (htmlOut) {
+    const dest = isAbsolute(htmlOut) ? htmlOut : join(root, htmlOut);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, renderHtmlReport(verdict, { lang, title: root.replace(/\\/g, "/").split("/").pop() }), "utf8");
+  }
+  if (args.includes("--json")) {
+    process.stdout.write(JSON.stringify(dirty.length ? { ...verdict, notRun: dirty } : verdict, null, 2) + "\n");
+  } else if (args.includes("--markdown")) {
+    const md = renderMarkdownReport(verdict, { lang, baseRef, note });
+    process.stdout.write(md);
+    const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+    if (summaryPath) {
+      try { appendFileSync(summaryPath, md, "utf8"); } catch { /* step summary is optional */ }
+    }
+  } else {
+    process.stdout.write(`soz-guard ci (against ${baseRef}): ${verdict.state}\n${verdictReport(verdict, false)}\n${note}`);
+  }
   return finished(verdict.state) ? 0 : 1;
 }
 
@@ -476,6 +496,16 @@ function suggestedProof(root: string): { run: string; from: string } | null {
       return { from: "package.json (node --test)",
                run: ["node", ...kept, "--test", "--test-reporter=junit", "--test-reporter-destination={junit}", "{files}"].join(" ") };
     }
+    const bin = (name: string) =>
+      existsSync(join(root, "node_modules", ".bin", name)) || existsSync(join(root, "node_modules", ".bin", `${name}.cmd`));
+    if (words[0] === "vitest" && bin("vitest")) {
+      return { from: "package.json (vitest)",
+               run: "npx --no-install vitest run --reporter=junit --outputFile={junit} {files}" };
+    }
+    if (words[0] === "jest" && bin("jest") && existsSync(join(root, "node_modules", "jest-junit"))) {
+      return { from: "package.json (jest + jest-junit)",
+               run: "npx --no-install jest --reporters=jest-junit --outputFile={junit} {files}" };
+    }
   }
   const pytest = READ(root, "pytest.ini") !== null ? "pytest.ini"
     : /^\[tool\.pytest/m.test(READ(root, "pyproject.toml") ?? "") ? "pyproject.toml"
@@ -575,9 +605,60 @@ function addSection(root: string, name: string): string {
   return current ? `${name}: soz-guard section appended` : `${name}: created`;
 }
 
+/** A ready-to-run GitHub Actions workflow that runs soz-guard ci on pull requests, writes the Markdown
+ * summary to GITHUB_STEP_SUMMARY, and uploads the single-file HTML evidence report as an artifact. */
+function installGithubWorkflow(root: string): string {
+  const rel = ".github/workflows/soz-guard.yml";
+  const path = join(root, rel);
+  if (existsSync(path)) return `${rel}: already there (left untouched)`;
+  const hasPkg = existsSync(join(root, "package.json"));
+  const hasLock = existsSync(join(root, "package-lock.json"));
+  const installStep = hasPkg
+    ? `      - name: Install dependencies\n        run: ${hasLock ? "npm ci" : "npm install"}\n`
+    : "";
+  const yml = `name: soz-guard
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+${installStep}      - name: Run soz-guard CI gate
+        run: npx @sezeren/soz-guard ci --checks --markdown --html .soz-guard/evidence.html
+      - name: Upload decision & evidence report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soz-guard-evidence
+          path: .soz-guard/evidence.html
+`;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, yml, "utf8");
+  return `${rel}: created (pull_request gate + step summary + evidence.html artifact)`;
+}
+
+type Preset = "vibe" | "team" | "strict";
+
 function init(dir: string, args: string[] = []): number {
-  const codex = args.includes("--codex"), gitHook = args.includes("--git");
-  const claude = args.includes("--claude") || args.includes("--sessions") || (!codex && !gitHook);
+  const presetRaw = flag(args, "--preset");
+  if (presetRaw !== undefined && !["vibe", "team", "strict"].includes(presetRaw))
+    throw new Error(`--preset is "vibe", "team" or "strict", not ${JSON.stringify(presetRaw)}`);
+  const preset = presetRaw as Preset | undefined;
+  const codex = args.includes("--codex"), gitHook = args.includes("--git"), github = args.includes("--github");
+  const claude = args.includes("--claude") || args.includes("--sessions") || (!codex && !gitHook && !github);
   const root = repoRoot(dir);
   if (!root) {
     process.stderr.write(`${dir} is not a git repository.\n`
@@ -642,6 +723,7 @@ function init(dir: string, args: string[] = []): number {
   }
   if (codex) done.push(installCodexHooks(root));
   if (gitHook) done.push(installGitHook(root, args.includes("--checks")));
+  if (github) done.push(installGithubWorkflow(root));
 
   const configPath = join(root, CONFIG_FILE);
   const proof = suggestedProof(root);
@@ -655,12 +737,22 @@ function init(dir: string, args: string[] = []): number {
         + `      "proof": ${JSON.stringify({ mode: "require", run: proof.run })}   (from ${proof.from})`);
   } else {
     const checks = suggestedChecks(root);
-    writeFileSync(configPath, JSON.stringify({ checks, criteria: [], runners: [], criteriaChanges: "block", assertions: "fewer", disable: [], exclude: [], maxBlocks: 3, rules: [],
-                                               ...(proof ? { proof: { mode: "off", run: proof.run } } : {}) }, null, 2) + "\n");
-    done.push(`${CONFIG_FILE}: created` + (checks.length ? ` with the check "${checks[0].run}": work is finished only when it passes`
+    const assertions = preset === "team" || preset === "strict" ? "any-change" : "fewer";
+    const proofCfg = !proof ? undefined
+      : preset === "strict" ? { mode: "require", run: proof.run, mutate: true }
+      : preset === "team" ? { mode: "require", run: proof.run }
+      : preset === "vibe" ? { mode: "report", run: proof.run }
+      : { mode: "off", run: proof.run };
+    const debtCfg = preset ? { mode: "require" } : undefined;
+    writeFileSync(configPath, JSON.stringify({
+      checks, criteria: [], runners: [], criteriaChanges: "block", assertions, disable: [], exclude: [], maxBlocks: 3, rules: [],
+      ...(proofCfg ? { proof: proofCfg } : {}),
+      ...(debtCfg ? { debt: debtCfg } : {}),
+    }, null, 2) + "\n");
+    done.push(`${CONFIG_FILE}: created${preset ? ` (preset: ${preset})` : ""}` + (checks.length ? ` with the check "${checks[0].run}": work is finished only when it passes`
       : `; add the checks that must pass ("checks": [{"name": "tests", "run": "..."}])`));
     done.push(proof
-      ? `${CONFIG_FILE}: "proof" is off; its command is filled in from ${proof.from}. To have a change shown by a test that fails before it, set "mode": "require"`
+      ? `${CONFIG_FILE}: "proof" is ${proofCfg!.mode}; its command is filled in from ${proof.from}.${proofCfg!.mode === "off" ? ' To have a change shown by a test that fails before it, set "mode": "require"' : ""}`
       : `${CONFIG_FILE}: "proof" is not set up: no test runner was recognised for certain (node --test, pytest), so no command was guessed.\n`
         + `      To use it, add "proof": {"mode": "require", "run": "<runs {files}, writes a JUnit report to {junit}>"} (README, "Proof")`);
   }
@@ -727,7 +819,7 @@ async function main(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
   if (cmd === "hook") return hook();
   if (cmd === "session-start") return sessionStart();
-  if (cmd === "init") return init(rest.find(a => !a.startsWith("--")) ?? process.cwd(), rest);
+  if (cmd === "init") return init(rest.find((a, i) => !a.startsWith("--") && rest[i - 1] !== "--preset") ?? process.cwd(), rest);
   if (cmd === "pre-commit") return preCommit(rest);
   if (cmd === "track") return track();
   if (cmd === "check") return check(rest);
@@ -748,7 +840,7 @@ async function main(argv: string[]): Promise<number> {
     else process.stdout.write(findings.length ? `Unfinished work in what changed:\n${report(findings)}\n` : "Nothing unfinished in what changed.\n");
     return findings.length ? 1 : 0;
   }
-  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | report [--out FILE] [--from-last] [--evidence PATH] [--lang tr|en] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" | proof --none "<why>" | debt [--json] [--top N] | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
+  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | report [--out FILE] [--from-last] [--evidence PATH] [--lang tr|en] | ci --base REF [--checks] [--criteria block|report] [--markdown] [--html FILE] | replay COMMIT|FROM..TO | accept "<why>" | proof --none "<why>" | debt [--json] [--top N] | pre-commit [--checks] | scan [--json] | init [DIR] [--preset vibe|team|strict] [--github] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
   return 2;
 }
 
