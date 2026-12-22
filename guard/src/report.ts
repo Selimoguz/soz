@@ -8,12 +8,14 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type Verdict } from "./verdict.ts";
+import { type TaskEvaluation } from "./tasks.ts";
 
 export type EvidenceImage = { name: string; mime: string; dataUri: string };
 export type ReportOptions = {
   lang?: "tr" | "en";
   title?: string;
   images?: EvidenceImage[];
+  tasks?: TaskEvaluation[];
 };
 
 const MIME: Record<string, string> = {
@@ -221,6 +223,21 @@ export function renderHtmlReport(v: Verdict, options: ReportOptions = {}): strin
   }
 
   const images = options.images ?? [];
+  const tasks = options.tasks ?? [];
+  for (const tk of tasks) {
+    for (const item of tk.items) {
+      const label = `${tk.task} / ${item.id}`;
+      if (item.state === "proven" || item.state === "confirmed") {
+        trustItems.push(`<li class="item ok"><span class="badge ok">${esc(item.state)}</span> <strong>${esc(label)}</strong> — ${esc(item.text)} <span class="muted">(${esc(item.detail)})</span></li>`);
+      } else if (item.state === "unproven") {
+        lackItems.push(`<li class="item warn"><span class="badge warn">unproven</span> <strong>${esc(label)}</strong> — ${esc(item.text)} <span class="muted">(${esc(item.detail)})</span></li>`);
+      } else if (item.state === "missing" || item.state === "awaiting-person") {
+        decideItems.push(`<li class="item ${item.state === "missing" ? "err" : "warn"}"><span class="badge ${item.state === "missing" ? "err" : "warn"}">${esc(item.state)}</span> <strong>${esc(label)}</strong> — ${esc(item.text)} <span class="muted">(${esc(item.detail)})</span></li>`);
+      } else if (item.state === "descoped") {
+        decideItems.push(`<li class="item info"><span class="badge info">descoped</span> <strong>${esc(label)}</strong> — ${esc(item.text)} <span class="muted">(${esc(item.detail)})</span></li>`);
+      }
+    }
+  }
   const imageSection = images.length ? `
   <section class="card">
     <h2>${esc(t.evidence)}</h2>

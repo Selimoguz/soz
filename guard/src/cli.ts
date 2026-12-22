@@ -40,6 +40,9 @@ import { manifestOf, digestOf } from "./package.ts";
 import { episodes, summarize, outcomesText, unverified, type LogEntry } from "./outcomes.ts";
 import { diagnose, diagnoseServer, doctorText, serverText, sessionLine, sessionContext, language } from "./doctor.ts";
 import { renderHtmlReport, renderMarkdownReport, loadEvidenceImages } from "./report.ts";
+import { startLive, type LiveHandle } from "./live.ts";
+import { initTaskFile, approveLocalTask, confirmLocalItem, evaluateLocalTasks } from "./local-tasks.ts";
+import { taskReport, type TaskEvaluation } from "./tasks.ts";
 
 const self = fileURLToPath(import.meta.url);
 const here = dirname(self);
@@ -910,37 +913,160 @@ function init(dir: string, args: string[] = []): number {
 }
 
 /** Single-file HTML decision & evidence report: what you can trust, what lacks proof, what needs a decision. */
-function reportHtml(args: string[]): number {
+async function reportHtml(args: string[]): Promise<number> {
   const root = repoRoot(process.cwd());
   if (!root) throw new Error("not in a git repository");
   const langArg = flag(args, "--lang");
   if (langArg && langArg !== "tr" && langArg !== "en")
     throw new Error(`--lang is "tr" or "en", not ${JSON.stringify(langArg)}`);
   const lang = (langArg as "tr" | "en" | undefined) ?? language();
-  let verdict: Verdict;
-  if (args.includes("--from-last")) {
-    const p = join(root, OWN_DIR, "last.json");
-    if (!existsSync(p)) throw new Error(`no last verdict at ${OWN_DIR}/last.json: run soz-guard check first`);
-    verdict = JSON.parse(readFileSync(p, "utf8")) as Verdict;
-  } else {
-    const base = flag(args, "--base") ?? "HEAD";
-    const runChecks = !args.includes("--no-checks");
-    verdict = evaluate(root, { range: { base }, checks: runChecks, source: "report" }).verdict;
+  const startCmd = flag(args, "--start");
+  const healthUrl = flag(args, "--health-url");
+  if (Boolean(startCmd) !== Boolean(healthUrl))
+    throw new Error("--start and --health-url are used together");
+  const startTimeoutRaw = flag(args, "--start-timeout");
+  const startTimeout = startTimeoutRaw ? Number(startTimeoutRaw) : 30;
+  if (!(Number.isFinite(startTimeout) && startTimeout > 0))
+    throw new Error(`--start-timeout is a positive number of seconds, not ${JSON.stringify(startTimeoutRaw)}`);
+
+  let live: LiveHandle | undefined;
+  const prevUrl = process.env.SOZ_GUARD_URL, prevEv = process.env.SOZ_GUARD_EVIDENCE_DIR;
+  try {
+    if (startCmd && healthUrl) {
+      live = await startLive({ start: startCmd, healthUrl, cwd: root, timeoutSeconds: startTimeout });
+      process.env.SOZ_GUARD_URL = live.url;
+      process.env.SOZ_GUARD_EVIDENCE_DIR = live.evidenceDir;
+    }
+    let verdict: Verdict;
+    if (args.includes("--from-last")) {
+      const p = join(root, OWN_DIR, "last.json");
+      if (!existsSync(p)) throw new Error(`no last verdict at ${OWN_DIR}/last.json: run soz-guard check first`);
+      verdict = JSON.parse(readFileSync(p, "utf8")) as Verdict;
+    } else {
+      const base = flag(args, "--base") ?? "HEAD";
+      const runChecks = !args.includes("--no-checks");
+      verdict = evaluate(root, { range: { base }, checks: runChecks, source: "report" }).verdict;
+    }
+    let tasks: TaskEvaluation[] | undefined;
+    if (args.includes("--tasks")) {
+      const res = evaluateLocalTasks(root, { base: flag(args, "--base"), ci: args.includes("--ci"), live });
+      tasks = res.evaluations;
+    }
+    const evidencePath = flag(args, "--evidence");
+    const images = [
+      ...(evidencePath ? loadEvidenceImages(isAbsolute(evidencePath) ? evidencePath : join(root, evidencePath)) : []),
+      ...(live ? live.images() : []),
+    ];
+    const title = flag(args, "--title") ?? root.replace(/\\/g, "/").split("/").pop();
+    const html = renderHtmlReport(verdict, { lang, title, images, tasks });
+    const outArg = flag(args, "--out");
+    if (outArg === "-") {
+      process.stdout.write(html);
+    } else {
+      const dest = outArg ? (isAbsolute(outArg) ? outArg : join(root, outArg)) : join(root, OWN_DIR, "evidence.html");
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, html, "utf8");
+      process.stdout.write(`soz-guard report: ${verdict.state} -> ${dest}\n`);
+    }
+    return finished(verdict.state) ? 0 : 1;
+  } finally {
+    if (prevUrl !== undefined) process.env.SOZ_GUARD_URL = prevUrl; else delete process.env.SOZ_GUARD_URL;
+    if (prevEv !== undefined) process.env.SOZ_GUARD_EVIDENCE_DIR = prevEv; else delete process.env.SOZ_GUARD_EVIDENCE_DIR;
+    live?.stop();
   }
-  const evidencePath = flag(args, "--evidence");
-  const images = evidencePath ? loadEvidenceImages(isAbsolute(evidencePath) ? evidencePath : join(root, evidencePath)) : [];
-  const title = flag(args, "--title") ?? root.replace(/\\/g, "/").split("/").pop();
-  const html = renderHtmlReport(verdict, { lang, title, images });
-  const outArg = flag(args, "--out");
-  if (outArg === "-") {
-    process.stdout.write(html);
-  } else {
-    const dest = outArg ? (isAbsolute(outArg) ? outArg : join(root, outArg)) : join(root, OWN_DIR, "evidence.html");
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, html, "utf8");
-    process.stdout.write(`soz-guard report: ${verdict.state} -> ${dest}\n`);
+}
+
+/** Local and CI acceptance task management: init, approve, confirm, check (no bare server needed). */
+async function taskCommand(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  const root = repoRoot(process.cwd());
+  if (!root) throw new Error("not in a git repository");
+  const askYes = async (prompt: string): Promise<boolean> => {
+    if (!process.stdin.isTTY) return false;
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    const answer = await new Promise<string>(res => rl.question(prompt, a => { rl.close(); res(a); }));
+    return answer.trim().toLowerCase() === "yes";
+  };
+  if (sub === "init") {
+    const id = rest[0];
+    const title = rest.slice(1).join(" ");
+    if (!id || id.startsWith("--")) throw new Error('usage: soz-guard task init <TASK-ID> ["<title>"]');
+    const rel = initTaskFile(root, id, title);
+    process.stdout.write(`Created ${rel}. Edit its items, then approve with: soz-guard task approve ${id}\n`);
+    return 0;
   }
-  return finished(verdict.state) ? 0 : 1;
+  if (sub === "approve") {
+    const id = rest.find((a, i) => !a.startsWith("--") && rest[i - 1] !== "--base");
+    if (!id) throw new Error("usage: soz-guard task approve <TASK-ID> [--base REF]");
+    if (!process.stdin.isTTY) {
+      process.stderr.write("soz-guard task approve must be run by a person in a terminal (agents cannot approve tasks).\n");
+      return 2;
+    }
+    if (!(await askYes(`Approve task ${id} items & bound tests? Type "yes": `))) {
+      process.stdout.write("Not approved.\n");
+      return 1;
+    }
+    const r = approveLocalTask(root, id, flag(rest, "--base") ?? "HEAD");
+    process.stdout.write(`Approved task ${r.task.task} (base ${r.base.slice(0, 10)}) -> ${r.path}\n`);
+    return 0;
+  }
+  if (sub === "confirm") {
+    const pos = rest.filter(a => !a.startsWith("--"));
+    const [id, itemId] = pos;
+    if (!id || !itemId) throw new Error("usage: soz-guard task confirm <TASK-ID> <ITEM-ID>");
+    if (!process.stdin.isTTY) {
+      process.stderr.write("soz-guard task confirm must be run by a person in a terminal.\n");
+      return 2;
+    }
+    if (!(await askYes(`Confirm item ${id}/${itemId}? Type "yes": `))) {
+      process.stdout.write("Not confirmed.\n");
+      return 1;
+    }
+    const r = confirmLocalItem(root, id, itemId);
+    process.stdout.write(`Confirmed ${id}/${itemId} -> ${r.path}\n`);
+    return 0;
+  }
+  if (sub === "check") {
+    const valueFlags = new Set(["--base", "--start", "--health-url", "--start-timeout", "--html", "--lang"]);
+    const taskId = rest.find((a, i) => !a.startsWith("--") && !valueFlags.has(rest[i - 1] ?? ""));
+    const startCmd = flag(rest, "--start");
+    const healthUrl = flag(rest, "--health-url");
+    if (Boolean(startCmd) !== Boolean(healthUrl))
+      throw new Error("--start and --health-url are used together");
+    const startTimeoutRaw = flag(rest, "--start-timeout");
+    const startTimeout = startTimeoutRaw ? Number(startTimeoutRaw) : 30;
+    const langArg = flag(rest, "--lang");
+    if (langArg && langArg !== "tr" && langArg !== "en")
+      throw new Error(`--lang is "tr" or "en", not ${JSON.stringify(langArg)}`);
+    const lang = (langArg as "tr" | "en" | undefined) ?? language();
+    let live: LiveHandle | undefined;
+    try {
+      if (startCmd && healthUrl) live = await startLive({ start: startCmd, healthUrl, cwd: root, timeoutSeconds: startTimeout });
+      const { evaluations, problems } = evaluateLocalTasks(root, { taskId, base: flag(rest, "--base"), ci: rest.includes("--ci"), live });
+      const ok = problems.length === 0 && evaluations.length > 0 && evaluations.every(e => e.verdict === "complete");
+      const htmlOut = flag(rest, "--html");
+      if (htmlOut) {
+        const baseVerdict = evaluate(root, { range: { base: flag(rest, "--base") ?? "HEAD" }, checks: false, record: false }).verdict;
+        if (!ok) baseVerdict.state = evaluations.some(e => e.verdict === "incomplete") ? "open" : "unverified";
+        else if (baseVerdict.state === "unchecked") baseVerdict.state = "verified";
+        const dest = isAbsolute(htmlOut) ? htmlOut : join(root, htmlOut);
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, renderHtmlReport(baseVerdict, { lang, title: root.replace(/\\/g, "/").split("/").pop(), images: live ? live.images() : [], tasks: evaluations }), "utf8");
+      }
+      if (rest.includes("--json")) {
+        process.stdout.write(JSON.stringify({ ok, evaluations, problems }, null, 2) + "\n");
+      } else {
+        for (const p of problems) process.stdout.write(`Problem: ${p}\n`);
+        if (!evaluations.length && !problems.length) process.stdout.write("No acceptance tasks found in acceptance/.\n");
+        for (const e of evaluations) process.stdout.write(taskReport(e) + "\n");
+      }
+      return ok ? 0 : 1;
+    } finally {
+      live?.stop();
+    }
+  }
+  process.stderr.write('usage: soz-guard task init <ID> ["<title>"] | approve <ID> [--base REF] | confirm <ID> <ITEM> | check [<ID>] [--base REF] [--ci] [--start "<cmd>" --health-url <url>] [--html FILE] [--json]\n');
+  return 2;
 }
 
 /** The digest of a file or folder, the way the gate records a package: to compare a live copy on a machine that is
@@ -969,6 +1095,7 @@ async function main(argv: string[]): Promise<number> {
   if (cmd === "scope") return scope(rest);
   if (cmd === "log") return logCommand(rest);
   if (cmd === "gate") return gate(rest);
+  if (cmd === "task") return taskCommand(rest);
   if (cmd === "report") return reportHtml(rest);
   if (cmd === "digest") return digest(rest);
   if (cmd === "doctor") return doctor(rest);
@@ -979,7 +1106,7 @@ async function main(argv: string[]): Promise<number> {
     else process.stdout.write(findings.length ? `Unfinished work in what changed:\n${report(findings)}\n` : "Nothing unfinished in what changed.\n");
     return findings.length ? 1 : 0;
   }
-  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] [--session ID] | report [--out FILE] [--from-last] [--evidence PATH] [--lang tr|en] | ci --base REF [--checks] [--criteria block|report] [--markdown] [--html FILE] | replay COMMIT|FROM..TO | accept "<why>" [--session ID] | proof --none "<why>" | debt [--json] [--top N] | scope PATTERN... [--why "<why>"] [--session ID] | pre-commit [--checks] | scan [--json] | init [DIR] [--preset vibe|team|strict] [--github] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
+  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] [--session ID] | task init|approve|confirm|check | report [--out FILE] [--from-last] [--start "<cmd>" --health-url <url>] [--evidence PATH] [--lang tr|en] | ci --base REF [--checks] [--criteria block|report] [--markdown] [--html FILE] | replay COMMIT|FROM..TO | accept "<why>" [--session ID] | proof --none "<why>" | debt [--json] [--top N] | scope PATTERN... [--why "<why>"] [--session ID] | pre-commit [--checks] | scan [--json] | init [DIR] [--preset vibe|team|strict] [--github] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
   return 2;
 }
 

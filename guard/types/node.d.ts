@@ -54,6 +54,11 @@ declare module "node:child_process" {
   export function spawnSync(file: string, args: string[], options: SpawnOptions): SpawnResult;
   /** A whole command line, run through a shell (as Claude Code runs a hook command). */
   export function spawnSync(command: string, options: SpawnOptions & { shell: true }): SpawnResult;
+  type ChildProc = { pid?: number; exitCode: number | null; kill(signal?: string): boolean; on(event: "exit", cb: (code: number | null) => void): void };
+  export function spawn(command: string, options: {
+    cwd?: string; shell?: boolean; env?: Record<string, string | undefined>;
+    stdio?: ("pipe" | "ignore")[]; windowsHide?: boolean; detached?: boolean;
+  }): ChildProc;
 }
 
 declare module "node:crypto" {
@@ -79,4 +84,10 @@ interface ImportMeta { url: string }
 declare class TextDecoder {
   constructor(label?: string);
   decode(input: Uint8Array): string;
+}
+declare function setTimeout(cb: () => void, ms: number): unknown;
+declare function fetch(url: string, init?: { signal?: unknown }): Promise<{ ok: boolean; status: number }>;
+declare class AbortController {
+  readonly signal: unknown;
+  abort(): void;
 }

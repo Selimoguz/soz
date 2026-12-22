@@ -171,11 +171,15 @@ export function runItem(dir: string, item: Item, env: Record<string, string | un
   if (env.SOZ_GUARD_PACKAGE && !isAbsolute(env.SOZ_GUARD_PACKAGE)) env = { ...env, SOZ_GUARD_PACKAGE: join(dir, env.SOZ_GUARD_PACKAGE) };
   if (item.test!.run.includes("{package}") && !env.SOZ_GUARD_PACKAGE)
     return { outcome: "error", message: "the test command uses {package}, but no package was built ($SOZ_GUARD_PACKAGE is not set)" };
+  if (item.test!.run.includes("{url}") && !env.SOZ_GUARD_URL)
+    return { outcome: "error", message: "the test command uses {url}, but no live server was started ($SOZ_GUARD_URL is not set)" };
   const out = mkdtempSync(join(tmpdir(), "soz-junit-"));
   const report = join(out, "junit.xml");
   try {
     let command = replaceToken(item.test!.run, "junit", report);
     if (env.SOZ_GUARD_PACKAGE) command = replaceToken(command, "package", env.SOZ_GUARD_PACKAGE);
+    if (env.SOZ_GUARD_URL) command = replaceToken(command, "url", env.SOZ_GUARD_URL);
+    if (env.SOZ_GUARD_EVIDENCE_DIR) command = replaceToken(command, "evidence", env.SOZ_GUARD_EVIDENCE_DIR);
     const r = spawnSync(command, { cwd: dir, shell: true, encoding: "utf8", env: { ...env, SOZ_GUARD_JUNIT: report },
                                           timeout: timeoutSeconds * 1000, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
     const tail = `${r.stdout ?? ""}${r.stderr ?? ""}`.replace(/\r/g, "").trim().split("\n").slice(-8).join("\n");

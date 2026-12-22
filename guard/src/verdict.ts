@@ -96,6 +96,15 @@ function runCheckOpen(root: string, c: Check): CheckResult {
     if (!pkg) return { name: c.name, run: c.run, status: "error", exitCode: null, seconds: 0, tail: "the check uses {package}, but SOZ_GUARD_PACKAGE is not set" };
     command = command.replace(/"\{package\}"|\{package\}/g, () => `"${pkg}"`);
   }
+  if (command.includes("{url}")) {
+    const url = process.env.SOZ_GUARD_URL;
+    if (!url) return { name: c.name, run: c.run, status: "error", exitCode: null, seconds: 0, tail: "the check uses {url}, but SOZ_GUARD_URL is not set" };
+    command = command.replace(/"\{url\}"|\{url\}/g, () => `"${url}"`);
+  }
+  if (command.includes("{evidence}") && process.env.SOZ_GUARD_EVIDENCE_DIR) {
+    const ev = process.env.SOZ_GUARD_EVIDENCE_DIR;
+    command = command.replace(/"\{evidence\}"|\{evidence\}/g, () => `"${ev}"`);
+  }
   const r = spawnSync(command, { cwd: root, encoding: "utf8", shell: true, timeout, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
   const seconds = Math.round((Date.now() - started) / 100) / 10;
   const output = `${r.stdout ?? ""}${r.stderr ?? ""}`.replace(/\r/g, "").split("\n");
