@@ -52,7 +52,15 @@ export type Config = {
  * RUN runs the given test files and writes a JUnit report: soz-guard puts the files in for {files} and the
  * report's path in for {junit}. LINK: folders the code before the change is given from the working tree
  * (dependencies, which git does not keep). */
-export type ProofConfig = { mode: "off" | "report" | "require"; run: string; link: string[]; timeoutSeconds: number };
+export type ProofConfig = {
+  mode: "off" | "report" | "require"; run: string; link: string[]; timeoutSeconds: number;
+  /** When true, mutates changed code lines in a temporary copy and checks that proven tests catch the break. */
+  mutate?: boolean;
+  /** Maximum number of mutants to test per run (default 6). */
+  maxMutants?: number;
+  /** Total wall-clock budget in seconds for mutation checks (default 60). Exceeding it never counts as passed. */
+  mutateBudgetSeconds?: number;
+};
 
 /** What debt.ts counts per file. */
 export const DEBT_MEASURES = [
@@ -92,7 +100,7 @@ export function configAt(root: string, rev: string): { config: Config; text: str
 export function parseConfig(text: string | null): Config {
   const config: Config = { rules: [...defaultRules], exclude: [...defaultExclude], disable: [], maxBlocks: 3,
                            checks: [], criteria: [...defaultCriteria], runners: [...defaultRunners], criteriaChanges: "block", assertions: "fewer",
-                           proof: { mode: "off", run: "", link: ["node_modules"], timeoutSeconds: 300 },
+                           proof: { mode: "off", run: "", link: ["node_modules"], timeoutSeconds: 300, mutate: false, maxMutants: 6, mutateBudgetSeconds: 60 },
                            debt: { mode: "off", maxFileLines: 400, maxFunctionLines: 80, maxNesting: 4, duplicateLines: 8, disable: [], exclude: [] } };
   if (text === null) return config;
   let parsed: unknown;
@@ -127,6 +135,12 @@ export function parseConfig(text: string | null): Config {
       throw new Error(`${CONFIG_FILE}: "proof.link" is a list of folders: ${JSON.stringify(p.link)}`);
     if (p.timeoutSeconds !== undefined && !(typeof p.timeoutSeconds === "number" && p.timeoutSeconds > 0))
       throw new Error(`${CONFIG_FILE}: "proof.timeoutSeconds" is a number of seconds: ${JSON.stringify(p.timeoutSeconds)}`);
+    if (p.mutate !== undefined && typeof p.mutate !== "boolean")
+      throw new Error(`${CONFIG_FILE}: "proof.mutate" is true or false: ${JSON.stringify(p.mutate)}`);
+    if (p.maxMutants !== undefined && !(Number.isInteger(p.maxMutants) && p.maxMutants > 0))
+      throw new Error(`${CONFIG_FILE}: "proof.maxMutants" is a whole number above 0: ${JSON.stringify(p.maxMutants)}`);
+    if (p.mutateBudgetSeconds !== undefined && !(typeof p.mutateBudgetSeconds === "number" && p.mutateBudgetSeconds > 0))
+      throw new Error(`${CONFIG_FILE}: "proof.mutateBudgetSeconds" is a number of seconds: ${JSON.stringify(p.mutateBudgetSeconds)}`);
     config.proof = { ...config.proof, ...p } as ProofConfig;
     // without {junit} a run gives no report, and an exit code cannot tell a failing test from one that never ran
     if (config.proof.mode !== "off" && !(config.proof.run.includes("{junit}") && config.proof.run.includes("{files}")))

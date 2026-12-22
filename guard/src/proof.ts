@@ -27,6 +27,14 @@ export const TEST_FILES = ["**/test/**", "**/tests/**", "**/__tests__/**", "**/*
  * before, or only the file as a whole was reported, so nothing shows that a behaviour was tested. */
 export type ProofCase = { name: string; before: Outcome | "absent"; now: Outcome | "absent"; why?: string };
 export type ProofState = "proven" | "missing" | "declared" | "unverified" | "not-needed";
+export type MutantStatus = "killed" | "survived" | "error";
+export type MutantOutcome = { file: string; line: number; before: string; after: string; status: MutantStatus };
+export type MutationSummary = {
+  status: "killed" | "survived" | "unverified" | "no-mutants";
+  total: number; killed: number; survived: number; errored: number;
+  budgetExceeded: boolean;
+  mutants: MutantOutcome[];
+};
 export type Proof = {
   state: ProofState;
   /** the code files the change touched, which a test has to show */
@@ -38,6 +46,8 @@ export type Proof = {
   detail: string;
   /** the agent's reason, when it said the change does not change behaviour */
   declared?: string;
+  /** Bounded mutation check on changed lines, when proof.mutate is enabled. */
+  mutation?: MutationSummary;
 };
 
 const DECLARED = "proof-declared.json";
@@ -208,7 +218,11 @@ export function proveChange(root: string, base: string, diff: Diff, config: Conf
       return c;
     });
     const shown = cases.filter(c => c.before === "fail" && c.now === "pass" && !c.why);
-    if (shown.length) return { code, tests, cases: shown, state: "proven", detail: `${shown.length} test case(s) failed before the change and pass now` };
+    if (shown.length) {
+      const baseProof: Proof = { code, tests, cases: shown, state: "proven", detail: `${shown.length} test case(s) failed before the change and pass now` };
+      if (!config.proof.mutate) return baseProof;
+      return applyMutationProof(root, diff, config, baseProof, shown.map(c => c.name));
+    }
     const said = [
       ...[...notLoaded].map(([f, err]) => `${f} could not load on the code before the change (${err})`),
       ...cases.filter(c => c.why && !notLoaded.has(fileName(c.name, tests)!))
@@ -224,19 +238,177 @@ export function proveChange(root: string, base: string, diff: Diff, config: Conf
   }
 }
 
+// --- Bounded deterministic mutation check on changed code lines ---------------------------------------
+
+type MutantCandidate = { file: string; line: number; before: string; after: string };
+
+const MUTATIONS: [RegExp, string][] = [
+  [/===/, "!=="],
+  [/!==/, "==="],
+  [/(?<![=!<>])==(?!=)/, "!="],
+  [/(?<![=!<>])!=(?!=)/, "=="],
+  [/>=/, "<"],
+  [/<=/, ">"],
+  [/&&/, "||"],
+  [/\|\|/, "&&"],
+  [/\btrue\b/, "false"],
+  [/\bfalse\b/, "true"],
+];
+
+const SKIP_MUTATE = /^\s*(?:\/\/|\/\*|\*|#|import\b|export\s+(?:type|interface)\b|type\s+\w+\s*=|interface\s+\w+|from\s+\S+\s+import\b)/;
+
+/** Collects deterministic single-line operator mutations on added code lines, spread across changed files. */
+export function collectMutants(diff: Diff, codeFiles: string[], maxMutants: number): MutantCandidate[] {
+  const byFile = new Map<string, MutantCandidate[]>();
+  for (const file of [...codeFiles].sort()) {
+    const added = diff.added.get(file) ?? [];
+    const list: MutantCandidate[] = [];
+    for (const [line, text] of added) {
+      if (!text.trim() || SKIP_MUTATE.test(text)) continue;
+      // Avoid mutating inside comments at end of line by matching only the code prefix.
+      const codePart = text.replace(/\/\/.*$/, "").replace(/#.*$/, "");
+      for (const [re, repl] of MUTATIONS) {
+        const m = re.exec(codePart);
+        if (!m) continue;
+        // Skip matches inside string literals (odd quote count before match).
+        const prefix = codePart.slice(0, m.index);
+        const sq = (prefix.match(/'/g) ?? []).length, dq = (prefix.match(/"/g) ?? []).length, bt = (prefix.match(/`/g) ?? []).length;
+        if (sq % 2 === 1 || dq % 2 === 1 || bt % 2 === 1) continue;
+        const after = text.slice(0, m.index) + repl + text.slice(m.index + m[0].length);
+        if (after !== text) {
+          list.push({ file, line, before: text, after });
+          break; // at most one mutant per changed line
+        }
+      }
+    }
+    if (list.length) byFile.set(file, list);
+  }
+  // Round-robin across files so one large file never starves mutants in other changed files.
+  const out: MutantCandidate[] = [];
+  const files = [...byFile.keys()].sort();
+  let round = 0;
+  while (out.length < maxMutants) {
+    let added = false;
+    for (const f of files) {
+      const list = byFile.get(f)!;
+      if (round < list.length) {
+        out.push(list[round]);
+        added = true;
+        if (out.length >= maxMutants) break;
+      }
+    }
+    if (!added) break;
+    round++;
+  }
+  return out;
+}
+
+/** Runs bounded mutations on a temporary copy of the current working tree. Exceeding the time budget without
+ * a killed mutant never passes: the proof becomes "unverified". */
+function applyMutationProof(root: string, diff: Diff, config: Config, baseProof: Proof, provenNames: string[]): Proof {
+  const maxMutants = config.proof.maxMutants ?? 6;
+  const budgetMs = (config.proof.mutateBudgetSeconds ?? 60) * 1000;
+  const candidates = collectMutants(diff, baseProof.code, maxMutants);
+  if (!candidates.length) {
+    return {
+      ...baseProof,
+      mutation: { status: "no-mutants", total: 0, killed: 0, survived: 0, errored: 0, budgetExceeded: false, mutants: [] },
+    };
+  }
+  const dir = mkdtempSync(join(tmpdir(), "soz-proof-mut-"));
+  const work = join(dir, "code");
+  try {
+    const tree = snapshotTree(root, config.exclude);
+    checkoutInto(root, tree, work);
+    for (const l of config.proof.link)
+      if (existsSync(join(root, l)) && !existsSync(join(work, l))) {
+        mkdirSync(dirname(join(work, l)), { recursive: true });
+        symlinkSync(join(root, l), join(work, l), "junction");
+      }
+    const deadline = Date.now() + budgetMs;
+    const outcomes: MutantOutcome[] = [];
+    let budgetExceeded = false;
+    for (const m of candidates) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 1000) { budgetExceeded = true; break; }
+      const target = join(work, m.file);
+      if (!existsSync(target)) continue;
+      const original = readFileSync(target, "utf8");
+      const eol = original.includes("\r\n") ? "\r\n" : "\n";
+      const lines = original.split(/\r?\n/);
+      if (m.line < 1 || m.line > lines.length || lines[m.line - 1] !== m.before) continue;
+      lines[m.line - 1] = m.after;
+      writeFileSync(target, lines.join(eol));
+      try {
+        const stepTimeout = Math.max(1, Math.min(config.proof.timeoutSeconds, Math.ceil(remainingMs / 1000)));
+        const r = runTests(config.proof.run, work, baseProof.tests, stepTimeout);
+        if (Date.now() >= deadline && ("error" in r)) { budgetExceeded = true; break; }
+        if ("error" in r) {
+          outcomes.push({ ...m, status: "error" });
+        } else {
+          const killed = provenNames.some(name => r.cases.get(name) === "fail");
+          const errored = !killed && provenNames.some(name => r.cases.get(name) === "error" || !r.cases.has(name));
+          outcomes.push({ ...m, status: killed ? "killed" : errored ? "error" : "survived" });
+        }
+      } finally {
+        writeFileSync(target, original);
+      }
+    }
+    const killed = outcomes.filter(x => x.status === "killed").length;
+    const survived = outcomes.filter(x => x.status === "survived").length;
+    const errored = outcomes.filter(x => x.status === "error").length;
+    const status: MutationSummary["status"] =
+      killed > 0 ? "killed"
+      : budgetExceeded ? "unverified"
+      : survived > 0 ? "survived"
+      : "unverified";
+    const mutation: MutationSummary = { status, total: outcomes.length, killed, survived, errored, budgetExceeded, mutants: outcomes };
+    if (status === "killed") {
+      return {
+        ...baseProof, mutation,
+        detail: `${baseProof.detail}; mutation check killed ${killed}/${outcomes.length} mutant(s)${budgetExceeded ? " (budget reached)" : ""}`,
+      };
+    }
+    if (status === "survived") {
+      const first = outcomes.find(x => x.status === "survived")!;
+      return {
+        ...baseProof, state: "missing", mutation,
+        detail: `mutation check: 0/${outcomes.length} mutant(s) killed — tests passed even after mutating ${first.file}:${first.line}`,
+      };
+    }
+    return {
+      ...baseProof, state: "unverified", mutation,
+      detail: budgetExceeded
+        ? `mutation check ran out of time (${config.proof.mutateBudgetSeconds ?? 60}s budget) before killing any mutant`
+        : `mutation check could not verify the tests (${errored}/${outcomes.length} errored)`,
+    };
+  } finally {
+    for (const l of config.proof.link) rmSync(join(work, l), { force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 const WHAT = { pass: "passed", fail: "failed", error: "could not run", absent: "was not there" } as const;
 
 /** The proof in words: for the agent, what to do; for a person, what it rests on. */
 export function proofReport(p: Proof, forAgent: boolean): string {
   const code = `${p.code.slice(0, 5).join(", ")}${p.code.length > 5 ? ", ..." : ""}`;
+  const mutNote = p.mutation && p.mutation.total > 0
+    ? ` Mutation check: ${p.mutation.killed}/${p.mutation.total} killed`
+      + (p.mutation.survived ? `, ${p.mutation.survived} survived` : "")
+      + (p.mutation.budgetExceeded ? " (time budget reached)" : "") + "."
+    : "";
   if (p.state === "proven")
-    return `Shown by a test: ${p.cases.map(c => c.name).join("; ")} failed before the change and passes now.`;
+    return `Shown by a test: ${p.cases.map(c => c.name).join("; ")} failed before the change and passes now.${mutNote}`;
   if (p.state === "declared")
     return `No test shows the change to ${code}; the agent says it does not change behaviour: ${p.declared}`;
   if (p.state === "unverified")
     return `Whether a test shows the change could not be found out: ${p.detail}`;
   const lines = p.cases.slice(0, 8).map(c => `  ${c.name}: before the change it ${WHAT[c.before]}, now it ${WHAT[c.now]}${c.why ? `; not a proof: ${c.why}` : ""}`);
-  return `No test shows the change to ${code}: ${p.detail}.${lines.length ? "\n" + lines.join("\n") : ""}`
+  const survivedLines = (p.mutation?.mutants ?? []).filter(m => m.status === "survived").slice(0, 5)
+    .map(m => `  survived mutant ${m.file}:${m.line}: ${m.before.trim()}  ->  ${m.after.trim()}`);
+  const detailLines = [...lines, ...survivedLines];
+  return `No test shows the change to ${code}: ${p.detail}.${detailLines.length ? "\n" + detailLines.join("\n") : ""}`
     + (forAgent ? `\nWrite a test that fails on the code as it was before your change and passes now: run as it was, it shows\n`
         + `the bug or the missing behaviour; it has to load on that code too, so it fails rather than not running,\n`
         + `and be a test case the report names (node:test's test(), a pytest function), not a whole file run as a script.\n`

@@ -1,10 +1,10 @@
 // node.d.ts — The few Node APIs soz-guard uses, typed here instead of depending on @types/node.
 
 declare module "node:fs" {
-  export function readFileSync(path: string | number, encoding: "utf8"): string;
+  export function readFileSync(path: string | number, encoding: "utf8" | "base64"): string;
   /** The bytes, for hashing a file whatever it holds. */
   export function readFileSync(path: string): Uint8Array;
-  export function writeFileSync(path: string, data: string, options?: { mode?: number } | string): void;
+  export function writeFileSync(path: string, data: string | Uint8Array, options?: { mode?: number } | string): void;
   export function existsSync(path: string): boolean;
   export function mkdirSync(path: string, options?: { recursive?: boolean }): void;
   export function mkdtempSync(prefix: string): string;

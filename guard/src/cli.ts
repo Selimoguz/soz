@@ -27,7 +27,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import { scan, report, repoRoot, loadConfig, parseConfig, configAt, CONFIG_FILE, OWN_DIR, gitIgnored as gitIgnoredPath, gitTracked, gitShow } from "./scan.ts";
-import { evaluate, verdictReport, deferredReport, criteriaFingerprint, writeOwn, appendLog, verifyLog, ACCEPTED } from "./verdict.ts";
+import { evaluate, verdictReport, deferredReport, criteriaFingerprint, writeOwn, appendLog, verifyLog, ACCEPTED, type Verdict } from "./verdict.ts";
 import { startSession, readBaseline, snapshotTree, readTouched, recordTouched, repoPath, beforeShell, afterShell,
          recordSessionLine, readSessionLine, markSessionLine, lineInReplies, codexOriginator } from "./session.ts";
 import { MARK, machineCommand, isThisSozGuard, powershellCommand, hookBody } from "./guard.ts";
@@ -36,6 +36,7 @@ import { declareNoBehaviourChange, proofReport } from "./proof.ts";
 import { measure, worktree, inventoryReport } from "./debt.ts";
 import { manifestOf, digestOf } from "./package.ts";
 import { diagnose, diagnoseServer, doctorText, serverText, sessionLine, sessionContext, language } from "./doctor.ts";
+import { renderHtmlReport, loadEvidenceImages } from "./report.ts";
 
 const self = fileURLToPath(import.meta.url);
 const here = dirname(self);
@@ -678,6 +679,40 @@ function init(dir: string, args: string[] = []): number {
   return 0;
 }
 
+/** Single-file HTML decision & evidence report: what you can trust, what lacks proof, what needs a decision. */
+function reportHtml(args: string[]): number {
+  const root = repoRoot(process.cwd());
+  if (!root) throw new Error("not in a git repository");
+  const langArg = flag(args, "--lang");
+  if (langArg && langArg !== "tr" && langArg !== "en")
+    throw new Error(`--lang is "tr" or "en", not ${JSON.stringify(langArg)}`);
+  const lang = (langArg as "tr" | "en" | undefined) ?? language();
+  let verdict: Verdict;
+  if (args.includes("--from-last")) {
+    const p = join(root, OWN_DIR, "last.json");
+    if (!existsSync(p)) throw new Error(`no last verdict at ${OWN_DIR}/last.json: run soz-guard check first`);
+    verdict = JSON.parse(readFileSync(p, "utf8")) as Verdict;
+  } else {
+    const base = flag(args, "--base") ?? "HEAD";
+    const runChecks = !args.includes("--no-checks");
+    verdict = evaluate(root, { range: { base }, checks: runChecks, source: "report" }).verdict;
+  }
+  const evidencePath = flag(args, "--evidence");
+  const images = evidencePath ? loadEvidenceImages(isAbsolute(evidencePath) ? evidencePath : join(root, evidencePath)) : [];
+  const title = flag(args, "--title") ?? root.replace(/\\/g, "/").split("/").pop();
+  const html = renderHtmlReport(verdict, { lang, title, images });
+  const outArg = flag(args, "--out");
+  if (outArg === "-") {
+    process.stdout.write(html);
+  } else {
+    const dest = outArg ? (isAbsolute(outArg) ? outArg : join(root, outArg)) : join(root, OWN_DIR, "evidence.html");
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, html, "utf8");
+    process.stdout.write(`soz-guard report: ${verdict.state} -> ${dest}\n`);
+  }
+  return finished(verdict.state) ? 0 : 1;
+}
+
 /** The digest of a file or folder, the way the gate records a package: to compare a live copy on a machine that is
  * not the gate's with  soz-guard gate package REV  there. */
 function digest(args: string[]): number {
@@ -703,6 +738,7 @@ async function main(argv: string[]): Promise<number> {
   if (cmd === "debt") return debt(rest);
   if (cmd === "log") return logCommand(rest);
   if (cmd === "gate") return gate(rest);
+  if (cmd === "report") return reportHtml(rest);
   if (cmd === "digest") return digest(rest);
   if (cmd === "doctor") return doctor(rest);
   if (cmd === "scan" || cmd === undefined) {
@@ -712,7 +748,7 @@ async function main(argv: string[]): Promise<number> {
     else process.stdout.write(findings.length ? `Unfinished work in what changed:\n${report(findings)}\n` : "Nothing unfinished in what changed.\n");
     return findings.length ? 1 : 0;
   }
-  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" | proof --none "<why>" | debt [--json] [--top N] | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
+  process.stderr.write('usage: soz-guard hook | doctor [--json] | check [--json] | report [--out FILE] [--from-last] [--evidence PATH] [--lang tr|en] | ci --base REF [--checks] [--criteria block|report] | replay COMMIT|FROM..TO | accept "<why>" | proof --none "<why>" | debt [--json] [--top N] | pre-commit [--checks] | scan [--json] | init [DIR] [--claude] [--local] [--sessions] [--codex] [--git [--checks]]\n');
   return 2;
 }
 
