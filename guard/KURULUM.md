@@ -1,7 +1,7 @@
 # soz-guard: kurulum, deneme ve kaldırma
 
 Bu belge ekipte bir deneme içindir: nasıl kurulur, kurduktan sonra ne görülür, beğenilmezse nasıl
-durdurulur ve nasıl tamamen kaldırılır. Buradaki her komut soz-guard 0.9 sürümüyle güncellenmiştir.
+durdurulur ve nasıl tamamen kaldırılır. Buradaki her komut soz-guard 0.10 sürümüyle güncellenmiştir.
 
 ## Ne yapar
 
@@ -58,7 +58,7 @@ Hazır profiller:
 
 - `--preset vibe`: Teknik borç artışını durdurur (`debt.mode = "require"`), tanınan koşucuda kanıtı bildirir (`proof.mode = "report"`).
 - `--preset team`: `assertions = "any-change"`, `debt.mode = "require"`, `proof.mode = "require"`.
-- `--preset strict`: `team` ayarlarına ek olarak değişen satırlarda süre bütçeli mutasyon kontrolü (`proof.mutate = true`).
+- `--preset strict`: `team` ayarlarına ek olarak değişen satırlarda süre bütçeli mutasyon kontrolü (`proof.mutate = true`: karşılaştırma, mantıksal, aritmetik ve sayı sabitleri) ve `proof --none` beyanı için kişi onayı (`proof.allowNone = "human"`).
 - `--github`: `.github/workflows/soz-guard.yml` dosyasını oluşturur (PR özeti + `evidence.html` raporu). Mevcut dosyayı ezmez.
 
 Çıktı ne eklediğini söyler. `package.json`'da `test` betiği varsa `.soz-guard.json`'a "işin bitmesi için

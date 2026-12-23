@@ -50,7 +50,7 @@ Available presets:
 
 - `--preset vibe`: turns on `debt.mode = "require"` and (when a runner is recognised) `proof.mode = "report"`.
 - `--preset team`: `assertions = "any-change"`, `debt.mode = "require"`, `proof.mode = "require"`.
-- `--preset strict`: like `team`, plus `proof.mutate = true` (bounded mutation check on changed lines).
+- `--preset strict`: like `team`, plus `proof.mutate = true` (bounded mutation check on changed lines) and `proof.allowNone = "human"` (`proof --none` requires a person's `soz-guard accept`).
 - `--github`: adds `.github/workflows/soz-guard.yml` (read-only permissions, `fetch-depth: 0`, Markdown PR summary in `GITHUB_STEP_SUMMARY`, and `.soz-guard/evidence.html` uploaded as an artifact). Existing workflow files are never overwritten.
 
 (Installed globally, not as a project dependency, so that the hook works the same on every machine,
@@ -171,7 +171,9 @@ both itself:
 - **No change in behaviour.** Moving or renaming code has no such test. The agent says so:
   `soz-guard proof --none "<why the behaviour is the same>"`. That holds for the working tree exactly as
   it is then; any edit after voids it. When the agent stops, soz-guard tells the person why no test shows
-  the change, as it does for a line marked `soz-guard: ignore`, and the log keeps it.
+  the change, as it does for a line marked `soz-guard: ignore`, and the log keeps it. With
+  `"allowNone": "human"` (enabled by `--preset strict`), an agent's `--none` declaration still holds the
+  work until a person accepts it with `soz-guard accept "<why>"`.
 - **When.** Only when everything else holds (no unfinished work, the checks passed), because it runs the
   tests twice. Once a change is shown, the result is kept for exactly that change.
 - **`soz-guard init` fills in `run`** for a runner it recognises for certain, and leaves `"mode"`
@@ -182,8 +184,9 @@ both itself:
   `python -m pytest`, ...). Anything else gets no command: init says so rather than guessing. An existing
   `.soz-guard.json` is not changed; init shows the `"proof"` to add.
 - **Bounded mutation check (`"mutate": true`).** Optional second pass after a Red→Green proof: mutates
-  changed code lines in a temporary copy (`===`↔`!==`, `>=`↔`<`, `<=`↔`>`, `&&`↔`||`, `true`↔`false`,
-  up to `maxMutants`, default `6`, within `mutateBudgetSeconds`, default `60`). If every mutant survives,
+  changed code lines in a temporary copy (`===`↔`!==`, `>=`↔`<`, `<=`↔`>`, `>`↔`<=`, `<`↔`>=`, `&&`↔`||`,
+  `true`↔`false`, arithmetic `+`↔`-` / `*`↔`/`, and numeric constants `N`→`0` / `0`→`1`, up to `maxMutants`,
+  default `6`, within `mutateBudgetSeconds`, default `60`). If every mutant survives,
   proof becomes `missing` (work stays `open`); if the time budget runs out before a mutant is killed,
   proof becomes `unverified` (never `proven`).
 - **`"mode"`.** `"off"` (the default) does not run it; `"report"` says what it found and leaves the
@@ -351,7 +354,8 @@ belong to the repository's owner. soz-guard treats a change to them as a person'
 | a test or CI file deleted | `open` | `open` |
 | `.soz-guard.json` changed | `open` | `open` |
 | a test switched off or narrowed: `.skip`, `.only`, `xit`, `@pytest.mark.skip`, `@Disabled` | `open` | `open` |
-| a real assertion swapped for one that cannot fail (`expect(true).toBe(true)`, `assert True`) | `open` | `open` |
+| a real assertion swapped for one that cannot fail (`expect(true).toBe(true)`, `expect("ok").toBeTruthy()`, `assert.strictEqual(1, 1)`, `expect(() => {}).not.toThrow()`, `assert True`) | `open` | `open` |
+| a value assertion weakened to an existence/truthiness-only check (`expect(total).toBe(118)` → `expect(total).toBeDefined()`) | `open` | `open` |
 | what runs the tests changed (see below) | `open` | `open` |
 
 `"fewer"` catches a test being emptied; `"any-change"` also catches an expected value quietly bent to
@@ -428,7 +432,7 @@ with `actions/checkout`, set `fetch-depth: 0` (a shallow clone is said plainly, 
 
 **Run soz-guard in CI from a source the pull request cannot change**: a published version pinned by
 number, or a commit of soz-guard's own repository pinned by hash. Never from a copy inside the
-repository being checked, which the agent's branch could have edited. (`npx @sezeren/soz-guard@0.9.0 ci ...`, by
+repository being checked, which the agent's branch could have edited. (`npx @sezeren/soz-guard@0.10.0 ci ...`, by
 exact version; the package is scoped, so `npx soz-guard@...` would ask npm for a different package.)
 
 ## On the server: the gate in front of what goes live
@@ -840,7 +844,7 @@ not its business.
 |---|---|---|
 | `todo` | `// TODO`, `# FIXME`, `@todo` in comments | "TODO" in a string or a test name |
 | `not-implemented` | `throw new Error("not implemented")`, `NotImplementedException`, `todo!()` | |
-| `swallowed-error` | `catch (e) {}`, `.catch(() => {})`, `except: pass` | a catch block that does something |
+| `swallowed-error` | `catch (e) {}`, `catch (e) { void e; }`, `catch (e) { console.log(e); }`, `.catch(() => {})`, `except: pass`, `except Exception as e: print(e)` | a catch block that handles, rethrows, returns a fallback, or logs with `console.error`/`console.warn` |
 | `skipped-test` | `test.skip(`, `it.todo(`, `xit(`, `@Disabled`, `pytest.mark.skip` | |
 | `deferred` | comments that put work off: "for now", "hard-coded", "wire this up later", "şimdilik", "yapılacak", "bağlanacak" | "retried later", "a temporary folder" |
 | `elided` | `// ...` and `// ... rest of the code` | spread syntax `...rest` |
