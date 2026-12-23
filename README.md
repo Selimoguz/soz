@@ -1,4 +1,39 @@
-# soz
+# soz & soz-guard
+
+[![npm version](https://img.shields.io/npm/v/@sezeren/soz-guard)](https://www.npmjs.com/package/@sezeren/soz-guard)
+[![soz-guard CI](https://github.com/Selimoguz/soz/actions/workflows/soz-guard-ci.yml/badge.svg)](https://github.com/Selimoguz/soz/actions/workflows/soz-guard-ci.yml)
+[![Zero runtime dependencies](https://img.shields.io/badge/dependencies-0-blue)](guard/package.json)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](guard/LICENSE)
+
+**What an AI agent claims, it has to prove — deterministically, with zero LLMs.**
+
+This repository holds two independent, zero-dependency tools built on the same principle:
+
+| Tool | When | What it enforces | Install / Docs |
+|---|---|---|---|
+| **[soz-guard](guard/README.md)** | At **development time**, before a coding agent's "done" counts | Catches unfinished work (`TODO`, empty/`console.log`-only catches, fake data), blocks test weakening, runs owner checks + Red→Green & mutation proofs, enforces debt ratchet & scope, and generates offline HTML decision reports (`evidence.html`) | `npm install -g @sezeren/soz-guard` · [Full Docs (EN)](guard/README.md) · [Kurulum (TR)](guard/KURULUM.md) |
+| **soz** *(below)* | At **runtime**, before an agent acts | Proves an agent's whole plan before execution: value provenance, effects, finite bounds, preview, human approval, and hash-chained audit | SBCL / Node 22 · [SPEC.md](SPEC.md) |
+
+---
+
+## soz-guard — Quickstart & Demo
+
+```sh
+npm install -g @sezeren/soz-guard
+soz-guard init --preset vibe --github
+```
+
+![soz-guard deterministic verification demo](guard/docs/demo.svg)
+
+| Agent caught (`OPEN`) | Proven & verified (`VERIFIED`) |
+|---|---|
+| ![Agent caught report](guard/docs/evidence-open.png) | ![Verified report](guard/docs/evidence-verified.png) |
+
+→ See **[guard/README.md](guard/README.md)** (English) or **[guard/KURULUM.md](guard/KURULUM.md)** (Türkçe) for Claude Code, Codex, Cursor, git hooks, CI, live app `--start`/`--health-url`, local acceptance tasks, and server gate setup.
+
+---
+
+## soz — The Runtime Plan Language
 
 **A small plan language that a language model writes and a checker proves, before anything runs.**
 
