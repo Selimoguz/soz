@@ -1,6 +1,19 @@
 # soz-guard
 
+[![npm version](https://img.shields.io/npm/v/@sezeren/soz-guard)](https://www.npmjs.com/package/@sezeren/soz-guard)
+[![CI](https://github.com/Selimoguz/soz/actions/workflows/soz-guard-ci.yml/badge.svg)](https://github.com/Selimoguz/soz/actions/workflows/soz-guard-ci.yml)
+[![Node >=18](https://img.shields.io/badge/node-%3E%3D18-brightgreen)](https://nodejs.org)
+[![Zero runtime dependencies](https://img.shields.io/badge/dependencies-0-blue)](package.json)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](LICENSE)
+
 **Work is finished when the checks say so, not when the agent does.**
+
+> Zero LLMs. Zero runtime dependencies. 100% deterministic verification wrapper for Claude Code, Codex, Cursor, git pre-commit, CI, and server gates.
+
+```sh
+npm install -g @sezeren/soz-guard
+soz-guard init --preset vibe --github
+```
 
 A coding agent writes a lot of code, in many tabs at once, and then says "done". Often it is not:
 a `TODO` here, a button whose handler is empty there, an error caught and dropped, an `example.com`
