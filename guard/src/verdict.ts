@@ -23,7 +23,7 @@ import { type CriteriaChange, criteriaChanges } from "./criteria.ts";
 import { runnerChanges } from "./runners.ts";
 import { type GuardState, guardState, guardChanges } from "./guard.ts";
 import { matchesAny } from "./rules.ts";
-import { type Proof, proveChange, proofReport } from "./proof.ts";
+import { type Proof, proveChange, proofReport, activeProofDeclaration } from "./proof.ts";
 import { type DebtGrowth, debtGrowth, debtReport } from "./debt.ts";
 import { type Scope, scopeOf, scopeReport, commitTime } from "./scope.ts";
 
@@ -308,6 +308,14 @@ export function evaluate(dir: string, o: EvaluateOptions = {}): { root: string; 
   if (committed !== null)
     criteria.push({ file: ACCEPTED, kind: "guard", evidence: sha256(`${ACCEPTED}\n${committed}`),
                     detail: "an acceptance is in git: a person accepts on their own machine, and an acceptance never travels with the change (git rm --cached it)" });
+  // When proof.allowNone is "human", an agent's `proof --none` declaration does not close the work on its own:
+  // a person accepts that declaration with `soz-guard accept "<why>"`, bound to exactly this change.
+  if (!range.head && before.config.proof.mode === "require" && before.config.proof.allowNone === "human") {
+    const declaredReason = activeProofDeclaration(root, diff, before.config);
+    if (declaredReason !== null)
+      criteria.push({ file: "-", kind: "proof", evidence: sha256(JSON.stringify(["proof-none", change, declaredReason])),
+                      detail: `agent declared no behaviour change (proof --none), which a person has to accept: ${declaredReason}` });
+  }
   const fingerprint = criteriaFingerprint(criteria);
   const accepted = committed === null ? readAccepted(root).find(a => a.criteria === fingerprint) ?? null : null;
   const criteriaAccepted = criteria.length > 0 && accepted !== null ? accepted.reason : null;

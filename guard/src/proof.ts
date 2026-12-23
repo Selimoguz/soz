@@ -76,6 +76,15 @@ function readDeclaration(root: string): Declaration | null {
   } catch { return null; }
 }
 
+/** The active `proof --none` reason for the current working tree, or null when no code changed or no matching declaration exists. */
+export function activeProofDeclaration(root: string, diff: Diff, config: Config, headTree?: string): string | null {
+  const code = [...diff.status.keys()].filter(f => isCode(f, config));
+  if (!code.length) return null;
+  const declared = readDeclaration(root);
+  if (!declared) return null;
+  return declared.tree === (headTree ?? snapshotTree(root, config.exclude)) ? declared.reason : null;
+}
+
 /** REV (a commit or a tree) checked out into DIR, through an index of its own. */
 function checkoutInto(root: string, rev: string, dir: string) {
   const index = join(dir, "..", `index-${process.pid}-${Date.now()}`);
@@ -253,6 +262,17 @@ const MUTATIONS: [RegExp, string][] = [
   [/\|\|/, "&&"],
   [/\btrue\b/, "false"],
   [/\bfalse\b/, "true"],
+  // Strict comparisons (require surrounding spaces so generics <T>, arrows =>, and JSX <Tag> are untouched).
+  [/(?<=[\w)\]]\s+)>(?=\s+[\w(\['"-])/, "<="],
+  [/(?<=[\w)\]]\s+)<(?=\s+[\w(\['"-])/, ">="],
+  // Arithmetic operators (skip quotes so string concatenation is untouched).
+  [/(?<=[\w)\]]\s+)\+(?=\s+[\w(])/, "-"],
+  [/(?<=[\w)\]]\s+)-(?=\s+[\w(])/, "+"],
+  [/(?<=[\w)\]]\s+)\*(?=\s+[\w(])/, "/"],
+  [/(?<=[\w)\]]\s+)\/(?=\s+[\w(])/, "*"],
+  // Numeric constants in value positions (catches wrong tax/discount rates, thresholds, or `return 0` stubs).
+  [/(?<=(?:return|[=+\-*/(:?,])\s+)(?!0(?:\.0+)?(?![\d.]))\d+(?:\.\d+)?\b(?!\s*:)/, "0"],
+  [/(?<=(?:return|[=+\-*/(:?,])\s+)0\b(?!\.\d|[xXbBoO]|\s*:)/, "1"],
 ];
 
 const SKIP_MUTATE = /^\s*(?:\/\/|\/\*|\*|#|import\b|export\s+(?:type|interface)\b|type\s+\w+\s*=|interface\s+\w+|from\s+\S+\s+import\b)/;
@@ -391,7 +411,7 @@ function applyMutationProof(root: string, diff: Diff, config: Config, baseProof:
 const WHAT = { pass: "passed", fail: "failed", error: "could not run", absent: "was not there" } as const;
 
 /** The proof in words: for the agent, what to do; for a person, what it rests on. */
-export function proofReport(p: Proof, forAgent: boolean): string {
+export function proofReport(p: Proof, forAgent: boolean, allowNone: "agent" | "human" = "agent"): string {
   const code = `${p.code.slice(0, 5).join(", ")}${p.code.length > 5 ? ", ..." : ""}`;
   const mutNote = p.mutation && p.mutation.total > 0
     ? ` Mutation check: ${p.mutation.killed}/${p.mutation.total} killed`
@@ -408,10 +428,11 @@ export function proofReport(p: Proof, forAgent: boolean): string {
   const survivedLines = (p.mutation?.mutants ?? []).filter(m => m.status === "survived").slice(0, 5)
     .map(m => `  survived mutant ${m.file}:${m.line}: ${m.before.trim()}  ->  ${m.after.trim()}`);
   const detailLines = [...lines, ...survivedLines];
+  const humanNote = allowNone === "human" ? " (a person must accept it with soz-guard accept)" : "";
   return `No test shows the change to ${code}: ${p.detail}.${detailLines.length ? "\n" + detailLines.join("\n") : ""}`
     + (forAgent ? `\nWrite a test that fails on the code as it was before your change and passes now: run as it was, it shows\n`
         + `the bug or the missing behaviour; it has to load on that code too, so it fails rather than not running,\n`
         + `and be a test case the report names (node:test's test(), a pytest function), not a whole file run as a script.\n`
-        + `If the change does not change behaviour (moving or renaming code), say so instead, and the user is told:\n`
+        + `If the change does not change behaviour (moving or renaming code), say so instead, and the user is told${humanNote}:\n`
         + `  soz-guard proof --none "<why the behaviour is the same>"` : "");
 }

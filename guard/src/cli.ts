@@ -880,7 +880,7 @@ function init(dir: string, args: string[] = []): number {
     const checks = suggestedChecks(root);
     const assertions = preset === "team" || preset === "strict" ? "any-change" : "fewer";
     const proofCfg = !proof ? undefined
-      : preset === "strict" ? { mode: "require", run: proof.run, mutate: true }
+      : preset === "strict" ? { mode: "require", run: proof.run, mutate: true, allowNone: "human" }
       : preset === "team" ? { mode: "require", run: proof.run }
       : preset === "vibe" ? { mode: "report", run: proof.run }
       : { mode: "off", run: proof.run };

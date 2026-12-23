@@ -147,12 +147,18 @@ const STUB_COMMENT = /^\s*(?:(?:\/\/|#)\s*(?:ignore|ignored|empty|noop|no-op|pas
 
 const CATCH_OPEN = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?:\/\/.*|\/\*.*\*\/\s*)?$|\.catch\(\s*(?:\([^)]*\)|\w+)?\s*=>\s*\{\s*(?:\/\/.*|\/\*.*\*\/\s*)?$/;
 const STUB_WORDS = String.raw`ignore|ignored|empty|noop|no-op|pass|skip|swallow|swallowed|nothing|do nothing|boş|yoksay|görmezden gel`;
+const CATCH_TRIVIAL_CORE = String.raw`void\s*(?:\(\s*\w+\s*\)|\w+)|_\s*=\s*\w+|console\.(?:log|debug)\s*\([^;{}]*\)`;
 const CATCH_INLINE_STUB = new RegExp(
-  String.raw`(?:\bcatch\s*(?:\([^)]*\))?|\.catch\(\s*(?:\([^)]*\)|\w+)?\s*=>)\s*\{\s*\/\*\s*(?:${STUB_WORDS})?\s*\*\/\s*\}`,
+  String.raw`(?:\bcatch\s*(?:\([^)]*\))?|\.catch\(\s*(?:\([^)]*\)|\w+)?\s*=>)\s*\{\s*(?:\/\*\s*(?:${STUB_WORDS})?\s*\*\/|${CATCH_TRIVIAL_CORE})\s*;?\s*\}|\.catch\(\s*(?:\([^)]*\)|\w+)?\s*=>\s*(?:${CATCH_TRIVIAL_CORE})\s*\)`,
+  "i",
+);
+const CATCH_TRIVIAL_LINE = new RegExp(
+  String.raw`^\s*(?:${CATCH_TRIVIAL_CORE})\s*;?\s*(?:\/\/.*|\/\*.*\*\/\s*)?$`,
   "i",
 );
 const PY_EXCEPT_OPEN = /^(\s*)except\b[^:\n]*:\s*(?:#.*)?$/;
-const PY_PASS = /^(\s*)(?:pass|\.\.\.)\s*(?:#.*)?$/;
+const PY_EXCEPT_INLINE_TRIVIAL = /\bexcept\b[^:\n]*:\s*(?:\.\.\.|print\s*\([^)]*\))\s*(?:#.*)?$/;
+const PY_PASS = /^(\s*)(?:pass|\.\.\.|print\s*\([^)]*\))\s*(?:#.*)?$/;
 
 const EMPTY_FN_OPEN = [
   /\bfunction\b[^{;]*\)\s*(?::\s*[\w<>\[\]|. ]+)?\s*\{\s*(?:\/\/.*|\/\*.*\*\/\s*)?$/,
@@ -207,8 +213,13 @@ export function scanMultilineBlocks(ls: [number, string][], ext: string, applica
       }
     }
 
-    // Python multiline: except ...:\n    pass  (or ...)
+    // Python single-line trivial except: except Exception as e: print(e) / except: ...
     if (checkCatch && ext === ".py") {
+      const pyInline = PY_EXCEPT_INLINE_TRIVIAL.exec(text);
+      if (pyInline) {
+        inspectBlock(i, i, applicableRules.get("swallowed-error")!, pyInline.index + 1);
+        continue;
+      }
       const ex = PY_EXCEPT_OPEN.exec(text);
       if (ex) {
         const baseIndent = ex[1].length;
@@ -248,6 +259,7 @@ export function scanMultilineBlocks(ls: [number, string][], ext: string, applica
       const t = ls[j][1];
       if (BLOCK_CLOSE.test(t)) { closeIdx = j; break; }
       if (ignoreReason(t) !== null) continue;
+      if (catchMatch && CATCH_TRIVIAL_LINE.test(t)) continue;
       if (!isBlankOrStub(t)) { onlyEmptyOrStub = false; break; }
     }
     if (closeIdx > i && onlyEmptyOrStub) {

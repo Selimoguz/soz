@@ -61,6 +61,10 @@ export type ScopeConfig = { mode: "off" | "report" | "require" };
  * (dependencies, which git does not keep). */
 export type ProofConfig = {
   mode: "off" | "report" | "require"; run: string; link: string[]; timeoutSeconds: number;
+  /** Who may excuse a code change from needing a proof via `soz-guard proof --none`:
+   * "agent" (default): the agent declares it and the person is told;
+   * "human": the agent's declaration still holds the work until a person accepts it with `soz-guard accept`. */
+  allowNone?: "agent" | "human";
   /** When true, mutates changed code lines in a temporary copy and checks that proven tests catch the break. */
   mutate?: boolean;
   /** Maximum number of mutants to test per run (default 6). */
@@ -107,7 +111,7 @@ export function configAt(root: string, rev: string): { config: Config; text: str
 export function parseConfig(text: string | null): Config {
   const config: Config = { rules: [...defaultRules], exclude: [...defaultExclude], disable: [], maxBlocks: 3,
                            checks: [], criteria: [...defaultCriteria], runners: [...defaultRunners], criteriaChanges: "block", assertions: "fewer",
-                           proof: { mode: "off", run: "", link: ["node_modules"], timeoutSeconds: 300, mutate: false, maxMutants: 6, mutateBudgetSeconds: 60 },
+                           proof: { mode: "off", run: "", link: ["node_modules"], timeoutSeconds: 300, allowNone: "agent", mutate: false, maxMutants: 6, mutateBudgetSeconds: 60 },
                            debt: { mode: "off", maxFileLines: 400, maxFunctionLines: 80, maxNesting: 4, duplicateLines: 8, disable: [], exclude: [] },
                            scope: { mode: "off" } };
   if (text === null) return config;
@@ -153,6 +157,8 @@ export function parseConfig(text: string | null): Config {
       throw new Error(`${CONFIG_FILE}: "proof.link" is a list of folders: ${JSON.stringify(p.link)}`);
     if (p.timeoutSeconds !== undefined && !(typeof p.timeoutSeconds === "number" && p.timeoutSeconds > 0))
       throw new Error(`${CONFIG_FILE}: "proof.timeoutSeconds" is a number of seconds: ${JSON.stringify(p.timeoutSeconds)}`);
+    if (p.allowNone !== undefined && p.allowNone !== "agent" && p.allowNone !== "human")
+      throw new Error(`${CONFIG_FILE}: "proof.allowNone" is "agent" or "human", not ${JSON.stringify(p.allowNone)}`);
     if (p.mutate !== undefined && typeof p.mutate !== "boolean")
       throw new Error(`${CONFIG_FILE}: "proof.mutate" is true or false: ${JSON.stringify(p.mutate)}`);
     if (p.maxMutants !== undefined && !(Number.isInteger(p.maxMutants) && p.maxMutants > 0))

@@ -11,7 +11,7 @@ import { matchesAny } from "./rules.ts";
 /** EVIDENCE is the SHA-256 of exactly what changed in the file (its removed and added lines): a person's
  * acceptance is bound to it, so a further change, even of the same kind, needs accepting again. */
 export type CriteriaChange = {
-  file: string; kind: "config" | "deleted" | "assertions-removed" | "assertions-changed" | "tests-skipped" | "runner" | "guard" | "debt" | "scope" | "session"; detail: string; evidence: string;
+  file: string; kind: "config" | "deleted" | "assertions-removed" | "assertions-changed" | "assertions-weakened" | "tests-skipped" | "runner" | "guard" | "debt" | "scope" | "session" | "proof"; detail: string; evidence: string;
 };
 
 const evidenceOf = (diff: Diff, file: string) =>
@@ -20,10 +20,29 @@ const evidenceOf = (diff: Diff, file: string) =>
 /** A line that asserts something, in most test frameworks. */
 const ASSERTION = /\b(expect|assert\w*|check|verify|should)\s*[.(]|\.(to|not\.to)(Be|Equal|StrictEqual|Have|Throw|Match|Contain)\w*\s*\(|\bassert\b|\bt\.(is|true|false|deepEqual|equal|throws)\s*\(/;
 
-/** An assertion that cannot fail: the same literal on both sides, or a bare true. It asserts nothing, so it
- * does not make up for one removed. */
-const TRIVIAL = /\bexpect\(\s*(true|false|null|undefined|-?\d+(?:\.\d+)?|'[^']*'|"[^"]*")\s*\)\.(?:toBe|toEqual|toStrictEqual)\(\s*\1\s*\)|\bassert\s+True\b|\bassert\s*\(\s*true\s*\)|\bassert(?:\.ok)?\(\s*true\s*\)|\bassertTrue\(\s*(?:true|True)\s*\)|\bassertEquals?\(\s*(-?\d+|true|"[^"]*")\s*,\s*\2\s*\)|\bt\.(?:true|pass)\(\s*(?:true)?\s*\)/;
+/** An assertion that cannot fail: the same literal on both sides, a literal truthiness/defined check,
+ * an empty callback not throwing, or a bare true. It asserts nothing, so it does not make up for one removed. */
+const LIT = String.raw`true|false|null|undefined|-?\d+(?:\.\d+)?|'[^']*'|"[^"]*"`;
+const TRUTHY_LIT = String.raw`true|[1-9]\d*(?:\.\d+)?|'[^']+'|"[^"]+"|\{\s*\}|\[\s*\]`;
+const FALSY_LIT = String.raw`false|0|''|""|null|undefined`;
+const TRIVIAL = new RegExp(
+  String.raw`\bexpect\(\s*(${LIT})\s*\)\.(?:toBe|toEqual|toStrictEqual)\(\s*\1\s*\)`
+  + String.raw`|\bexpect\(\s*(?:${TRUTHY_LIT})\s*\)\.(?:toBeTruthy|toBeDefined|not\.toBeNull|not\.toBeUndefined)\(\s*\)`
+  + String.raw`|\bexpect\(\s*(?:${FALSY_LIT})\s*\)\.toBeFalsy\(\s*\)`
+  + String.raw`|\bexpect\(\s*null\s*\)\.toBeNull\(\s*\)|\bexpect\(\s*undefined\s*\)\.toBeUndefined\(\s*\)`
+  + String.raw`|\bexpect\(\s*(?:\(\s*\)\s*=>\s*\{\s*\}|function\s*\(\s*\)\s*\{\s*\})\s*\)\.not\.toThrow\(\s*\)`
+  + String.raw`|\bassert\s+(?:True\b|not\s+False\b|(${LIT})\s*==\s*\2)`
+  + String.raw`|\bassert(?:\.ok)?\(\s*(?:true|[1-9]\d*|'[^']+'|"[^"]+")\s*\)`
+  + String.raw`|\bassert\.(?:strictEqual|equal|deepEqual|deepStrictEqual)\(\s*(${LIT})\s*,\s*\3\s*\)`
+  + String.raw`|\bassertTrue\(\s*(?:true|True)\s*\)|\bassertFalse\(\s*(?:false|False)\s*\)`
+  + String.raw`|\bassertEquals?\(\s*(${LIT})\s*,\s*\4\s*\)`
+  + String.raw`|\bt\.(?:true|pass)\(\s*(?:true)?\s*\)`,
+);
 const asserts = (t: string) => ASSERTION.test(t) && !TRIVIAL.test(t);
+
+/** Existence/truthiness-only assertions: fine in new tests, but downgrading an existing value assertion
+ * (toBe(118), assert.equal(x, 42)) to one of these weakens the test even when assertion count stays equal. */
+const WEAK_ASSERT = /\bexpect\([^)]*\)\s*\.(?:toBeDefined|toBeTruthy|toBeFalsy|not\.toBeUndefined|not\.toBeNull)\s*\(\s*\)|\bassert\s+[\w.]+\s+is\s+not\s+None\b|\bassertNotNull\s*\(/;
 
 /** A test switched off or narrowed down: .skip, .only (every other test then does not run), xit, a skip
  * decorator. Assertion counts do not see it: the test is still there, it just no longer runs. */
@@ -60,6 +79,16 @@ export function criteriaChanges(diff: Diff, config: Config): CriteriaChange[] {
     const added = (diff.added.get(file) ?? []).filter(([, t]) => asserts(t));
     if (removed.length > added.length) {
       out.push({ file, kind: "assertions-removed", evidence, detail: `${removed.length - added.length} assertion(s) fewer: ${lines(removed)}` });
+      continue;
+    }
+    // Even under "fewer", replacing a concrete value assertion with an existence/truthiness-only check weakens the test.
+    const removedStrong = removed.filter(([, t]) => !WEAK_ASSERT.test(t));
+    const addedStrong = added.filter(([, t]) => !WEAK_ASSERT.test(t));
+    const removedWeak = removed.length - removedStrong.length;
+    const addedWeak = added.length - addedStrong.length;
+    if (removedStrong.length > addedStrong.length && addedWeak > removedWeak) {
+      out.push({ file, kind: "assertions-weakened", evidence,
+                 detail: `${removedStrong.length - addedStrong.length} value assertion(s) weakened to existence/truthiness-only check(s): ${lines(removedStrong)}` });
       continue;
     }
     // Every existing assertion the diff removes counts, even when an identical line is added elsewhere:
