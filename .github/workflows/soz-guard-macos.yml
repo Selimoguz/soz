@@ -1,0 +1,37 @@
+name: soz-guard macOS CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "guard/**"
+      - "!guard/*.md"
+      - "!guard/docs/**"
+      - ".github/workflows/soz-guard-macos.yml"
+  pull_request:
+    paths:
+      - "guard/**"
+      - "!guard/*.md"
+      - "!guard/docs/**"
+      - ".github/workflows/soz-guard-macos.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install TypeScript toolchain
+        working-directory: impl/ts
+        run: npm ci
+      - name: Typecheck, test, and build soz-guard
+        working-directory: guard
+        run: npm test && npm run build
