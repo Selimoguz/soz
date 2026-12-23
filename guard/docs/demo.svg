@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 470" width="920" height="470" role="img" aria-label="soz-guard deterministic verification workflow demo">
+  <style>
+    .bg { fill: #0d1117; }
+    .bar { fill: #161b22; }
+    .border { fill: none; stroke: #30363d; stroke-width: 1.5; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; font-size: 13.5px; }
+    .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12.5px; fill: #8b949e; font-weight: 600; }
+    .prompt { fill: #58a6ff; font-weight: 700; }
+    .cmd { fill: #f0f6fc; font-weight: 600; }
+    .muted { fill: #8b949e; }
+    .red { fill: #ff7b72; font-weight: 700; }
+    .amber { fill: #d29922; font-weight: 700; }
+    .green { fill: #3fb950; font-weight: 700; }
+    .cyan { fill: #79c0ff; }
+    .s1 { opacity: 0; animation: show1 16s infinite; }
+    .s2 { opacity: 0; animation: show2 16s infinite; }
+    .s3 { opacity: 0; animation: show3 16s infinite; }
+    .s4 { opacity: 0; animation: show4 16s infinite; }
+    @keyframes show1 { 0%, 2% { opacity: 0; } 4%, 96% { opacity: 1; } 100% { opacity: 0; } }
+    @keyframes show2 { 0%, 20% { opacity: 0; } 22%, 96% { opacity: 1; } 100% { opacity: 0; } }
+    @keyframes show3 { 0%, 46% { opacity: 0; } 48%, 96% { opacity: 1; } 100% { opacity: 0; } }
+    @keyframes show4 { 0%, 70% { opacity: 0; } 72%, 96% { opacity: 1; } 100% { opacity: 0; } }
+  </style>
+
+  <rect x="1" y="1" width="918" height="468" rx="12" class="bg"/>
+  <path d="M 1 13 Q 1 1 13 1 L 907 1 Q 919 1 919 13 L 919 36 L 1 36 Z" class="bar"/>
+  <rect x="1" y="1" width="918" height="468" rx="12" class="border"/>
+  <line x1="1" y1="36" x2="919" y2="36" stroke="#30363d" stroke-width="1"/>
+  <circle cx="22" cy="18" r="5.5" fill="#ff5f56"/>
+  <circle cx="40" cy="18" r="5.5" fill="#ffbd2e"/>
+  <circle cx="58" cy="18" r="5.5" fill="#27c93f"/>
+  <text x="460" y="23" text-anchor="middle" class="title">soz-guard 0.10.0 — Zero-LLM Deterministic Verification Loop</text>
+
+  <!-- Step 1: Setup -->
+  <g class="s1 mono">
+    <text x="24" y="66"><tspan class="prompt">$</tspan> <tspan class="cmd">soz-guard init --preset strict --github</tspan></text>
+    <text x="24" y="88" class="muted">  .soz-guard.json: created (preset: strict)  proof=require + mutate=true + allowNone=human  debt=require</text>
+    <text x="24" y="108" class="muted">  .github/workflows/soz-guard.yml: created (PR summary + evidence.html artifact)</text>
+  </g>
+
+  <!-- Step 2: Agent cuts corners -->
+  <g class="s2 mono">
+    <text x="24" y="142"><tspan class="prompt">$</tspan> <tspan class="cmd">soz-guard check</tspan>  <tspan class="muted"># agent left catch(e){ console.log(e) } &amp; weakened assertion</tspan></text>
+    <text x="24" y="164" class="red">  Not finished.  (exit 1 / Claude &amp; Codex Stop hook: exit 2 -> agent continues)</text>
+    <text x="24" y="185" class="amber">  src/vat.mjs:5       [swallowed-error]     catch (err) { console.log(err); }</text>
+    <text x="24" y="206" class="amber">  test/vat.test.mjs   [assertions-weakened] expect(total).toBe(118) -&gt; expect(total).toBeDefined()</text>
+  </g>
+
+  <!-- Step 3: Mutation catches hollow test -->
+  <g class="s3 mono">
+    <text x="24" y="240"><tspan class="prompt">$</tspan> <tspan class="cmd">soz-guard check</tspan>  <tspan class="muted"># agent fixed catch, wrote hollow test: assert.ok(vat(100) &gt; 0)</tspan></text>
+    <text x="24" y="262" class="red">  Not finished.  No test shows the change to src/vat.mjs:</text>
+    <text x="24" y="283" class="amber">  mutation check: 0/1 mutant(s) killed — tests passed even after mutating src/vat.mjs:2</text>
+    <text x="24" y="304" class="muted">    survived mutant src/vat.mjs:2:  return price * 0.18;  -&gt;  return price / 0.18;</text>
+  </g>
+
+  <!-- Step 4: Real value test kills mutant + report -->
+  <g class="s4 mono">
+    <text x="24" y="340"><tspan class="prompt">$</tspan> <tspan class="cmd">soz-guard report --start "npm run dev" --health-url http://127.0.0.1:3000/health</tspan></text>
+    <text x="24" y="362" class="green">  VERIFIED  unit-tests (0.2s), live-order-ui (0.4s)</text>
+    <text x="24" y="383" class="green">  Shown by a test: calculateVat computes 18% failed before and passes now. Mutation check: 1/1 killed.</text>
+    <text x="24" y="404" class="cyan">  Wrote single-file report (1 live screenshot embedded): .soz-guard/evidence.html</text>
+    <rect x="24" y="422" width="872" height="28" rx="6" fill="#132a1c" stroke="#238636"/>
+    <text x="460" y="441" text-anchor="middle" class="green">Work is finished when the checks say so — not when the agent does.</text>
+  </g>
+</svg>

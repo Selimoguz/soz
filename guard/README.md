@@ -15,6 +15,25 @@ npm install -g @sezeren/soz-guard
 soz-guard init --preset vibe --github
 ```
 
+![soz-guard deterministic verification demo](docs/demo.svg)
+
+### How it works
+
+```mermaid
+flowchart LR
+  A["Coding agent says 'done'"] --> B["Static rules & anti-bypass\n(TODO, empty/log-only catch, fake data)"]
+  B --> C["Goalpost & scope guard\n(deleted/weakened tests, debt ratchet, scope)"]
+  C --> D["Required checks & Red→Green proof\n(+ bounded mutation & live --start/--health-url)"]
+  D -->|Any gap| E["OPEN — Agent stopped\n(or waits for human `soz-guard accept`)"]
+  D -->|All hold| F["VERIFIED\n(single-file evidence.html + CI / server gate)"]
+```
+
+### Single-file HTML decision report (`soz-guard report`)
+
+| Agent caught (`OPEN`) | Proven & verified (`VERIFIED`) |
+|---|---|
+| ![Agent caught report](docs/evidence-open.png) | ![Verified report](docs/evidence-verified.png) |
+
 A coding agent writes a lot of code, in many tabs at once, and then says "done". Often it is not:
 a `TODO` here, a button whose handler is empty there, an error caught and dropped, an `example.com`
 where real data should be; or the tests were never run; or the test that failed was quietly
